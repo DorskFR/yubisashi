@@ -2,19 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { type IncomingMessage, request, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect, isIP, type Socket } from 'node:net';
-import type { Duplex } from 'node:stream';
+import type { Duplex, Readable } from 'node:stream';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
-import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
-import {
-	bootstrap,
-	CSP_HEADERS,
-	frameAncestors,
-	injectFirstScript,
-	injectScript,
-	isNavigation,
-	relaxCsp,
-} from './frame.ts';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { bootstrap, CSP_HEADERS, frameAncestors, isNavigation, relaxCsp } from './frame.ts';
+import { createInjector } from './inject.ts';
 import { createLookChannel, type LookChannel } from './look.ts';
 import { HMR_WATCH_JS, HMR_WATCH_PATH } from './picker/hmr-watch.ts';
 
@@ -109,30 +102,23 @@ function responseHeaders(
 	return out;
 }
 
-const decode = (body: Buffer, encoding: string) => {
+/** The body as plain bytes; null for an encoding this proxy cannot read. */
+function decoded(up: IncomingMessage, encoding: string): Readable | null {
 	switch (encoding) {
 		case 'gzip':
 		case 'x-gzip':
-			return gunzipSync(body);
+			return up.pipe(createGunzip());
 		case 'deflate':
-			return inflateSync(body);
+			return up.pipe(createInflate());
 		case 'br':
-			return brotliDecompressSync(body);
+			return up.pipe(createBrotliDecompress());
 		case '':
 		case 'identity':
-			return body;
+			return up;
 		default:
 			return null;
 	}
-};
-
-const readAll = (stream: IncomingMessage) =>
-	new Promise<Buffer>((resolve, reject) => {
-		const chunks: Buffer[] = [];
-		stream.on('data', (c: Buffer) => chunks.push(c));
-		stream.on('end', () => resolve(Buffer.concat(chunks)));
-		stream.on('error', reject);
-	});
+}
 
 async function servePicker(
 	pathname: string,
@@ -237,22 +223,39 @@ export function createProxy(options: ProxyOptions): Proxy {
 					up.pipe(res);
 					return;
 				}
-				readAll(up)
-					.then((raw) => {
-						const body = decode(raw, (headers['content-encoding'] ?? '').toLowerCase());
-						if (body === null) {
-							res.writeHead(status, headers);
-							return res.end(raw);
-						}
-						const page = injectFirstScript(body.toString('utf8'), HMR_WATCH_PATH);
-						const html = injectScript(page, PICKER_PATH);
-						delete headers['content-encoding'];
-						delete headers['transfer-encoding'];
-						headers['content-length'] = String(Buffer.byteLength(html));
-						res.writeHead(status, headers);
-						res.end(html);
-					})
-					.catch((err: Error) => fail(res, `${target.origin} sent a broken page (${err.message})`));
+				const page = decoded(up, (headers['content-encoding'] ?? '').toLowerCase());
+				if (!page) {
+					res.writeHead(status, headers);
+					up.pipe(res);
+					return;
+				}
+				const injector = createInjector({
+					contentType: headers['content-type'] ?? '',
+					first: HMR_WATCH_PATH,
+					picker: PICKER_PATH,
+				});
+				for (const name of ['content-encoding', 'transfer-encoding', 'content-length'])
+					delete headers[name];
+				const start = () => {
+					if (!res.headersSent) res.writeHead(status, headers);
+				};
+				const broken = (err?: Error) =>
+					fail(res, `${target.origin} sent a broken page (${err?.message ?? 'aborted'})`);
+				up.on('aborted', () => broken());
+				up.on('error', broken);
+				if (page !== up) page.on('error', broken);
+				page.on('data', (chunk: Buffer) => {
+					const out = injector.push(chunk);
+					if (!out.length) return;
+					start();
+					if (res.write(out)) return;
+					page.pause();
+					res.once('drain', () => page.resume());
+				});
+				page.on('end', () => {
+					start();
+					res.end(injector.end());
+				});
 			},
 		);
 		upstream.on('error', (err) => {

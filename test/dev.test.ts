@@ -41,6 +41,8 @@ const PAGE = '<!doctype html><html><head><title>up</title></head><body><h1>up</h
 /** What a browser sends when the response becomes a document. */
 const DOCUMENT = { accept: 'text/html', 'sec-fetch-dest': 'document' };
 
+const SJIS = Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]);
+
 const listen = (server: Server) =>
 	new Promise<string>((r) =>
 		server.listen(0, '127.0.0.1', () =>
@@ -88,6 +90,15 @@ function upstreamServer() {
 					.end();
 			case '/redir':
 				return res.writeHead(302, { location: `http://${req.headers.host}/after` }).end();
+			case '/slow':
+				res.writeHead(200, { 'content-type': 'text/html' });
+				res.write('<html><head><title>slow</title></head><body><p>shell</p>');
+				setTimeout(() => res.end('<p>late</p></body></html>'), 1500);
+				return;
+			case '/sjis':
+				return res
+					.writeHead(200, { 'content-type': 'text/html; charset=Shift_JIS' })
+					.end(Buffer.concat([Buffer.from('<head></head><body>'), SJIS]));
 			case '/broken':
 				res.writeHead(200, { 'content-type': 'text/html' });
 				res.write('<html><head>');
@@ -139,14 +150,15 @@ describe('http proxy', () => {
 		await new Promise((r) => upstream.close(r));
 	});
 
-	test('injects the picker once, fixes content-length, relaxes frame headers', async () => {
+	test('injects the picker once, drops content-length, relaxes frame headers', async () => {
 		const res = await fetch(`${origin}/`, {
 			headers: { ...DOCUMENT, origin, referer: `${origin}/from` },
 		});
 		const html = await res.text();
 		assert.match(html, PICKER_SCRIPT);
 		assert.equal(html.match(/__yubi\/picker\.js/g)?.length, 1);
-		assert.equal(res.headers.get('content-length'), String(Buffer.byteLength(html)));
+		assert.equal(res.headers.get('content-length'), null, 'the length of the bare page is dropped');
+		assert.ok(html.endsWith('</html>'));
 		assert.equal(res.headers.get('x-frame-options'), null);
 		assert.equal(
 			res.headers.get('content-security-policy'),
@@ -189,6 +201,26 @@ describe('http proxy', () => {
 		const source = await watch.text();
 		assert.match(source, /vite-hmr/);
 		assert.match(source, /window\.parent === window/);
+	});
+
+	test('a streamed page arrives as it is written, not at the end', async () => {
+		const res = await fetch(`${origin}/slow`, { headers: DOCUMENT });
+		const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+		const started = Date.now();
+		const first = Buffer.from((await reader.read()).value ?? []).toString();
+		assert.match(first, /picker\.js.*shell/s);
+		assert.ok(Date.now() - started < 1000, 'the shell waited for the end of the page');
+		let rest = '';
+		for (let part = await reader.read(); !part.done; part = await reader.read())
+			rest += Buffer.from(part.value).toString();
+		assert.match(rest, /late<\/p><\/body><\/html>$/);
+	});
+
+	test('a page in another charset keeps its bytes', async () => {
+		const res = await fetch(`${origin}/sjis`, { headers: DOCUMENT });
+		const bytes = Buffer.from(await res.arrayBuffer());
+		assert.ok(bytes.subarray(-SJIS.length).equals(SJIS));
+		assert.match(bytes.toString('latin1'), PICKER_SCRIPT);
 	});
 
 	test('a page that breaks mid-body ends with a 502 instead of hanging', async () => {

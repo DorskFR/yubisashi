@@ -10,6 +10,7 @@ import {
 	parentOrigins,
 	relaxCsp,
 } from '../frame.ts';
+import { createInjector, type Injector } from '../inject.ts';
 
 export { injectScript, parentOrigins, relaxCsp };
 
@@ -84,26 +85,33 @@ const toBuffer = (chunk: unknown): Buffer =>
 			: Buffer.from(String(chunk));
 
 function injectHtml(res: ServerResponse) {
-	const chunks: Buffer[] = [];
-	const write = res.write.bind(res);
-	const end = res.end.bind(res);
-	let buffering: boolean | undefined;
+	const write = res.write.bind(res) as (...a: unknown[]) => boolean;
+	const end = res.end.bind(res) as (...a: unknown[]) => ServerResponse;
+	let injector: Injector | null | undefined;
 	const decide = () => {
-		if (buffering === undefined) buffering = isHtml(res);
-		return buffering;
+		if (injector === undefined)
+			injector = isHtml(res)
+				? createInjector({ contentType: header(res, 'content-type'), picker: SCRIPT_SRC })
+				: null;
+		return injector;
 	};
+	const callbackOf = (args: unknown[]) =>
+		args.find((r) => typeof r === 'function') as (() => void) | undefined;
 	res.write = ((chunk: unknown, ...rest: unknown[]) => {
-		if (!decide()) return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
-		if (chunk) chunks.push(toBuffer(chunk));
+		const active = decide();
+		if (!active) return write(chunk, ...rest);
+		const out = active.push(toBuffer(chunk ?? ''));
+		const callback = callbackOf(rest);
+		if (out.length) return write(out, callback);
+		if (callback) process.nextTick(callback);
 		return true;
 	}) as typeof res.write;
 	res.end = ((chunk: unknown, ...rest: unknown[]) => {
-		const callback = rest.find((r) => typeof r === 'function') as (() => void) | undefined;
-		if (!decide()) return (end as (...a: unknown[]) => ServerResponse)(chunk, ...rest);
-		if (chunk && typeof chunk !== 'function') chunks.push(toBuffer(chunk));
-		const html = injectScript(Buffer.concat(chunks).toString('utf8'), SCRIPT_SRC);
-		if (!res.headersSent) res.setHeader('content-length', Buffer.byteLength(html));
-		return end(html, callback);
+		const active = decide();
+		if (!active) return end(chunk, ...rest);
+		const last = chunk && typeof chunk !== 'function' ? active.push(toBuffer(chunk)) : null;
+		const out = Buffer.concat([last ?? Buffer.alloc(0), active.end()]);
+		return end(out, callbackOf([chunk, ...rest]));
 	}) as typeof res.end;
 }
 
