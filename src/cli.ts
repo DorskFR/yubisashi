@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
+import { constants } from 'node:os';
 import { parseArgs } from 'node:util';
 import { runGo, runShow } from './agent-cli.ts';
-import { resolveCctui, startDev } from './dev.ts';
+import { type DevHandle, resolveCctui, startDev } from './dev.ts';
 import { parentOrigins } from './frame.ts';
 import { runLook } from './look-cli.ts';
 
@@ -133,7 +134,20 @@ async function main(argv: string[]) {
 		log(
 			`yubisashi: warning: serving plain HTTP on ${host}; anyone on that network can read the traffic`,
 		);
-	const handle = await startDev({
+	const abort = new AbortController();
+	let handle: DevHandle | undefined;
+	let exitCode: number | undefined;
+	/** The first reason to stop decides the exit code. */
+	const stop = (code: number) => {
+		if (exitCode !== undefined) return;
+		exitCode = code;
+		if (handle) void handle.close().finally(() => process.exit(code));
+		else abort.abort();
+	};
+	process.on('SIGINT', () => stop(130));
+	process.on('SIGTERM', () => stop(143));
+	process.on('SIGHUP', () => stop(129));
+	const started = await startDev({
 		command,
 		target: values.target,
 		port,
@@ -146,9 +160,21 @@ async function main(argv: string[]) {
 		lookTimeout,
 		noLook: values['no-look'],
 		log,
-	}).catch((err: Error) => fail(err.message));
+		signal: abort.signal,
+	}).catch((err: Error) => (exitCode === undefined ? fail(err.message) : process.exit(exitCode)));
+	handle = started;
+	if (exitCode !== undefined) {
+		await started.close();
+		process.exit(exitCode);
+	}
+	const { child } = started;
+	const childGone = (code: number | null, signal: NodeJS.Signals | null) =>
+		stop(code ?? 128 + (signal ? constants.signals[signal] : 0));
+	child?.on('exit', childGone);
+	if (child && (child.exitCode !== null || child.signalCode !== null))
+		childGone(child.exitCode, child.signalCode);
 
-	for (const url of handle.urls) process.stdout.write(`yubisashi: ${url}\n`);
+	for (const url of started.urls) process.stdout.write(`yubisashi: ${url}\n`);
 	log(`yubisashi: framing allowed from ${origins.join(', ')}`);
 	if (cctui) log(`yubisashi: published as a cctui preview of session ${cctui.sessionId}`);
 	if (!values['no-look'])
@@ -157,14 +183,6 @@ async function main(argv: string[]) {
 		log(
 			'yubisashi: the certificate is self-signed; open one of the URLs above in a browser tab and accept it once, then the yubisashi pane can frame it',
 		);
-
-	const stop = (code: number) => {
-		void handle.close().then(() => process.exit(code));
-	};
-	process.on('SIGINT', () => stop(130));
-	process.on('SIGTERM', () => stop(143));
-	process.on('SIGHUP', () => stop(129));
-	handle.child?.on('exit', (code) => process.exit(code ?? 1));
 }
 
 void main(process.argv.slice(2));

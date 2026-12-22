@@ -1,7 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { type Plugin, searchForWorkspaceRoot } from 'vite';
-import { bootstrap, CSP_HEADERS, injectScript, parentOrigins, relaxCsp } from '../frame.ts';
+import {
+	bootstrap,
+	CSP_HEADERS,
+	frameAncestors,
+	injectScript,
+	isNavigation,
+	parentOrigins,
+	relaxCsp,
+} from '../frame.ts';
 
 export { injectScript, parentOrigins, relaxCsp };
 
@@ -17,7 +25,7 @@ const PICKER_URL = new URL('../picker/index.js', import.meta.url);
 
 type Header = number | string | readonly string[];
 
-function relaxHeaders(res: ServerResponse, origins: string[]) {
+function relaxHeaders(res: ServerResponse, origins: string[], inject: boolean) {
 	const fix = (name: string, value: Header): Header | null => {
 		const key = name.toLowerCase();
 		if (key === 'x-frame-options') return null;
@@ -43,7 +51,12 @@ function relaxHeaders(res: ServerResponse, origins: string[]) {
 				if (fixed === null) delete headers[name];
 				else headers[name] = fixed;
 			}
-		if (isHtml(res, headers)) {
+		if (
+			header(res, 'content-type', headers).includes('text/html') &&
+			!header(res, 'content-security-policy', headers)
+		)
+			setHeader('content-security-policy', frameAncestors(origins));
+		if (inject && isHtml(res, headers)) {
 			res.removeHeader('content-length');
 			for (const name of Object.keys(headers ?? {}))
 				if (name.toLowerCase() === 'content-length') delete headers?.[name];
@@ -124,9 +137,10 @@ export function yubisashi(options: YubisashiOptions = {}): Plugin {
 		configureServer(server) {
 			if (!origins.length) return;
 			server.config.logger.info(`yubisashi: framing allowed from ${origins.join(', ')}`);
-			server.middlewares.use((_req: IncomingMessage, res: ServerResponse, next: () => void) => {
-				relaxHeaders(res, origins);
-				injectHtml(res);
+			server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+				const inject = isNavigation(req.headers);
+				relaxHeaders(res, origins, inject);
+				if (inject) injectHtml(res);
 				next();
 			});
 		},

@@ -5,6 +5,7 @@ import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { type Browser, chromium } from 'playwright';
 import { build, createServer, type ViteDevServer } from 'vite';
+import { isNavigation } from '../dist/frame.js';
 import type { ChildMessage } from '../dist/picker/index.js';
 import { injectScript, parentOrigins, relaxCsp, yubisashi } from '../dist/vite/index.js';
 
@@ -48,8 +49,30 @@ describe('helpers', () => {
 	test('relaxCsp swaps only frame-ancestors', () => {
 		assert.equal(
 			relaxCsp("default-src 'self'; frame-ancestors 'none'; img-src *", ['https://a.test']),
-			"default-src 'self'; img-src *; frame-ancestors https://a.test",
+			"default-src 'self'; img-src *; frame-ancestors 'self' https://a.test",
 		);
+	});
+
+	test('relaxCsp only widens: listed sources stay, and the app may still frame itself', () => {
+		assert.equal(
+			relaxCsp('frame-ancestors https://portal.test', ['https://a.test']),
+			"frame-ancestors 'self' https://portal.test https://a.test",
+		);
+	});
+
+	test('relaxCsp widens each policy of a repeated header', () => {
+		assert.equal(
+			relaxCsp("default-src 'self', frame-ancestors 'none'", ['https://a.test']),
+			"default-src 'self', frame-ancestors 'self' https://a.test",
+		);
+	});
+
+	test('isNavigation tells documents from fetched fragments', () => {
+		assert.equal(isNavigation({ 'sec-fetch-dest': 'iframe', accept: '*/*' }), true);
+		assert.equal(isNavigation({ 'sec-fetch-dest': 'empty', accept: 'text/html' }), false);
+		assert.equal(isNavigation({ 'sec-fetch-mode': 'cors', accept: 'text/html' }), false);
+		assert.equal(isNavigation({ accept: 'text/html,*/*' }), true);
+		assert.equal(isNavigation({ accept: '*/*' }), false);
 	});
 
 	test('injectScript prefers </head>, reuses a page nonce, and never leaves the page untouched', () => {
@@ -86,15 +109,17 @@ describe('plain vite', () => {
 		try {
 			const { origin, close } = await serve(await plain());
 			try {
-				const res = await fetch(`${origin}/`);
+				const res = await fetch(`${origin}/`, { headers: { 'sec-fetch-dest': 'document' } });
 				const html = await res.text();
 				assert.match(html, PICKER_SCRIPT);
 				assert.equal(html.match(/virtual:yubisashi/g)?.length, 1);
 				assert.equal(res.headers.get('x-frame-options'), null);
 				assert.equal(
 					res.headers.get('content-security-policy'),
-					`frame-ancestors ${PARENT} https://second.example`,
+					`frame-ancestors 'self' ${PARENT} https://second.example`,
 				);
+				const fragment = await (await fetch(`${origin}/`)).text();
+				assert.doesNotMatch(fragment, PICKER_SCRIPT, 'fetched HTML is left alone');
 				const length = res.headers.get('content-length');
 				assert.ok(
 					length === null || length === String(Buffer.byteLength(html)),
@@ -199,12 +224,13 @@ describe('sveltekit', () => {
 	});
 
 	test('the rendered page carries the picker once and allows the parent to frame it', async () => {
-		const res = await fetch(`${kit.origin}/`);
+		const res = await fetch(`${kit.origin}/`, { headers: { 'sec-fetch-dest': 'document' } });
 		const html = await res.text();
 		assert.match(html, /Kit fixture/);
 		assert.match(html, PICKER_SCRIPT);
 		assert.equal(html.match(/virtual:yubisashi/g)?.length, 1);
 		assert.equal(res.headers.get('x-frame-options'), null);
+		assert.match(res.headers.get('content-security-policy') ?? '', /^frame-ancestors 'self' http/);
 	});
 
 	test('framed from the parent origin, a click reports the svelte source of the element', async () => {
