@@ -434,8 +434,85 @@ describe('look shot', () => {
 		await app.evaluate(() => window.scrollTo(0, 0));
 	});
 
+	const colourAt = async (png: Buffer, x: number, y: number) =>
+		page.evaluate(
+			async ([data, x, y]) => {
+				const bitmap = await createImageBitmap(
+					await (await fetch(`data:image/png;base64,${data}`)).blob(),
+				);
+				const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+				const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
+				ctx.drawImage(bitmap, 0, 0);
+				return [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)].join(',');
+			},
+			[png.toString('base64'), x, y] as const,
+		);
+
+	test('a scrolled viewport shot keeps fixed and sticky elements where the user sees them', async () => {
+		await app.evaluate(() => {
+			const add = (id: string, css: string, parent: Element = document.body) => {
+				const el = document.createElement('div');
+				el.id = id;
+				el.style.cssText = css;
+				parent.append(el);
+				return el;
+			};
+			add(
+				'fixed-bar',
+				'position:fixed;top:0;left:0;width:100px;height:40px;background:rgb(255,0,0)',
+			);
+			const tall = add('tall', 'position:absolute;top:0;left:200px;width:300px;height:5000px');
+			add('stuck', 'position:sticky;top:60px;height:40px;background:rgb(0,0,255)', tall);
+			add(
+				'mark',
+				'position:absolute;top:1300px;left:0;width:300px;height:40px;background:rgb(0,128,0)',
+				tall,
+			);
+			window.scrollTo(0, 1000);
+		});
+		try {
+			const out = join(dir, 'fixed.png');
+			const run = await yubi(dir, 'shot', '--out', out, '--timeout', '20');
+			assert.equal(run.code, 0, run.stderr);
+			const png = readFileSync(out);
+			assert.equal(await colourAt(png, 50, 20), '255,0,0', 'the fixed bar');
+			assert.equal(await colourAt(png, 250, 80), '0,0,255', 'the sticky bar');
+			assert.equal(await colourAt(png, 250, 320), '0,128,0', 'the content scrolled to');
+			assert.equal(await app.locator('[data-yubi-stuck]').count(), 0);
+			assert.equal(
+				await app.locator('#stuck').evaluate((el) => getComputedStyle(el).position),
+				'sticky',
+			);
+		} finally {
+			await app.evaluate(() => {
+				for (const id of ['fixed-bar', 'tall']) document.getElementById(id)?.remove();
+				window.scrollTo(0, 0);
+			});
+		}
+	});
+
+	test('a page with too many nodes is refused before the tab freezes', async () => {
+		await app.evaluate(() => {
+			const many = document.createElement('div');
+			many.id = 'many';
+			many.style.cssText = 'position:absolute;top:0;left:0;width:10px;height:10px;overflow:hidden';
+			many.innerHTML = '<i></i>'.repeat(20_001);
+			document.body.append(many);
+		});
+		try {
+			const started = Date.now();
+			const run = await yubi(dir, 'shot', '#many', '--timeout', '20');
+			assert.notEqual(run.code, 0);
+			assert.match(run.stderr, /more than 20000 nodes/);
+			assert.ok(Date.now() - started < 5000);
+		} finally {
+			await app.evaluate(() => document.getElementById('many')?.remove());
+		}
+	});
+
 	test('a shot over its time budget fails with that reason, not a lost browser', async () => {
 		const state = JSON.parse(readFileSync(join(dir, '.yubisashi', 'dev.json'), 'utf8'));
+		const started = Date.now();
 		const res = await fetch(`${origin}/__yubi/look`, {
 			method: 'POST',
 			headers: { authorization: `Bearer ${state.token}`, 'content-type': 'application/json' },
@@ -443,6 +520,7 @@ describe('look shot', () => {
 		});
 		assert.equal(res.status, 422);
 		assert.match(((await res.json()) as { error: string }).error, /time budget/);
+		assert.ok(Date.now() - started < 5000, `answered after ${Date.now() - started}ms`);
 		await app.waitForFunction(
 			() => (document.querySelector('[data-yubi="root"]') as HTMLElement).style.display === '',
 		);
