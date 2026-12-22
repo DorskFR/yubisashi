@@ -59,10 +59,21 @@ export function isNavigation(headers: IncomingHttpHeaders): boolean {
 
 const pageNonce = (html: string) => html.match(/<script[^>]*\snonce="([^"]+)"/i)?.[1];
 
+const nonceAttr = (html: string) => {
+	const nonce = pageNonce(html);
+	return nonce ? ` nonce="${nonce}"` : '';
+};
+const firstTag = (html: string, src: string) => `<script${nonceAttr(html)} src="${src}"></script>`;
+const pickerTag = (html: string, src: string) =>
+	`<script type="module"${nonceAttr(html)} src="${src}"></script>`;
+
+/** Both scripts side by side, for a page whose head has no end to put the picker before. */
+export const scriptTags = (html: string, first: string | undefined, picker: string) =>
+	(first ? firstTag(html, first) : '') + pickerTag(html, picker);
+
 /** A classic, blocking script at the very start of `<head>`, so it runs before any module. */
 export function injectFirstScript(html: string, src: string): string {
-	const nonce = pageNonce(html);
-	const tag = `<script${nonce ? ` nonce="${nonce}"` : ''} src="${src}"></script>`;
+	const tag = firstTag(html, src);
 	const head = html.match(/<head(\s[^>]*)?>/i);
 	if (head?.index !== undefined) {
 		const at = head.index + head[0].length;
@@ -73,8 +84,7 @@ export function injectFirstScript(html: string, src: string): string {
 }
 
 export function injectScript(html: string, src: string): string {
-	const nonce = pageNonce(html);
-	const tag = `<script type="module"${nonce ? ` nonce="${nonce}"` : ''} src="${src}"></script>`;
+	const tag = pickerTag(html, src);
 	if (/<\/head>/i.test(html)) return html.replace(/<\/head>/i, `${tag}</head>`);
 	if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}</body>`);
 	return html + tag;
