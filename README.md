@@ -173,10 +173,14 @@ yubi show --clear
 ### Security model
 
 - `yubi dev` generates a random token per run and writes `{ scheme, host, port, token, pid }` to
-  `.yubisashi/dev.json` in its working directory (mode 0600, `.yubisashi/` added to
-  `.git/info/exclude`), removed on exit. `POST /__yubi/look` requires
+  `.yubisashi/dev.json` in its working directory (mode 0600, next to a `.gitignore` that
+  excludes the directory), removed on exit. `POST /__yubi/look` requires
   `Authorization: Bearer <token>`: the cctui tunnel also arrives on loopback, so loopback alone
   is not proof of who is asking.
+- The proxy answers only to `localhost`, IP addresses, the target's name and the `--advertise`
+  name; any other `Host` gets a 403, so a DNS-rebinding page cannot reach the dev server.
+- Only the page itself and `--parent-origin` may frame the app, and the picker starts looking for
+  requests only once the pane has told it the user's choice.
 - The picker side (`GET /__yubi/look/events`, `POST /__yubi/look/result/:id`,
   `POST /__yubi/look/state/:sub`) is reached through the pane's frame, so it is protected by the
   tunnel's owner authentication, like the app itself. Request ids are unguessable nonces, a

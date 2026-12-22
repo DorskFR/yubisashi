@@ -63,6 +63,7 @@ export function createShow({ doc, win, root, onShown }: ShowOptions): Show {
 	root.append(layer);
 	const marks = new Map<number, Mark>();
 	const past = new Map<number, { el: Element; label: string }>();
+	/** Never restarts: the pane and the agent keep referring to highlights that are gone. */
 	let next = 1;
 	let raf = 0;
 
@@ -124,7 +125,6 @@ export function createShow({ doc, win, root, onShown }: ShowOptions): Show {
 	function clear() {
 		const n = marks.size;
 		for (const id of [...marks.keys()]) remove(id);
-		next = 1;
 		return n;
 	}
 
@@ -148,7 +148,6 @@ export function createShow({ doc, win, root, onShown }: ShowOptions): Show {
 		}
 		if (!all.length)
 			return { error: `no element matches "${selector}"`, matches: { count: 0, first: [] } };
-		if (!marks.size) next = 1;
 		const chosen = args.all === true ? all.slice(0, MAX_SHOWN) : all.slice(0, 1);
 		const first = chosen[0] as Element;
 		if (offscreen(first.getBoundingClientRect(), win))

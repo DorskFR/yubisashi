@@ -1,5 +1,6 @@
 import { selectorOf } from './inspect.ts';
 import { type LookContext, type LookHandler, lookPage, type PageInfo } from './look.ts';
+import { deepActive, isTyping } from './typing.ts';
 
 export type GoAction = 'back' | 'forward' | 'reload';
 
@@ -12,7 +13,6 @@ export type GoResult =
 
 export const SETTLE_QUIET_MS = 300;
 export const SETTLE_CAP_MS = 5_000;
-const TYPING = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
 
 type Navigation = {
 	canGoBack: boolean;
@@ -29,14 +29,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The field the user is typing into with unsaved text, as a selector; null when idle. */
 export function busyField(doc: Document, root: Element): string | null {
-	const el = doc.activeElement;
-	if (!el || root.contains(el) || !el.matches(TYPING)) return null;
+	const el = deepActive(doc);
+	if (!el || root.contains(el) || !isTyping(el) || el.localName === 'select') return null;
 	const field = el as HTMLInputElement;
 	const dirty =
 		typeof field.value === 'string' && typeof field.defaultValue === 'string'
 			? field.value !== field.defaultValue
 			: (el.textContent ?? '').trim() !== '';
-	return dirty ? selectorOf(el) : null;
+	return dirty ? selectorOf(doc.activeElement ?? el) : null;
 }
 
 async function waitFor(cond: () => boolean, cap: number) {

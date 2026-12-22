@@ -378,7 +378,7 @@ export class YubiController {
 		if (!msg) return;
 		if (this.status !== 'connected') {
 			this.status = 'connected';
-			this.post({ type: 'look:allow', allowed: this.lookAllowed });
+			if (msg.type !== 'route') this.post({ type: 'look:allow', allowed: this.lookAllowed });
 		}
 		switch (msg.type) {
 			case 'pick:state':
@@ -386,6 +386,7 @@ export class YubiController {
 				break;
 			case 'route':
 				this.route = msg.route;
+				this.post({ type: 'look:allow', allowed: this.lookAllowed });
 				break;
 			case 'pick:cancel':
 				this.picking = false;

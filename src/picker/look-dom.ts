@@ -65,11 +65,22 @@ export function resolveOne(
 	};
 }
 
+const SECRET_AUTOCOMPLETE = /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i;
+
+/** A field whose value must not reach the agent: frameworks mirror it into the `value` attribute. */
+const isSecret = (el: Element) =>
+	el.localName === 'input' &&
+	((el as HTMLInputElement).type === 'password' ||
+		el.getAttribute('type')?.toLowerCase() === 'password' ||
+		SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') ?? ''));
+
 function attrsOf(el: Element): string {
+	const secret = isSecret(el);
 	const out: string[] = [];
 	for (const a of el.attributes) {
 		let value = a.value;
-		if (a.name === 'd' || a.name === 'points') value = cut(value, 24);
+		if (secret && a.name === 'value' && value !== '') value = '•••';
+		else if (a.name === 'd' || a.name === 'points') value = cut(value, 24);
 		else if (a.name === 'style' || a.name === 'srcset' || a.name.startsWith('data-'))
 			value = cut(value, MAX_ATTR);
 		else if (value.startsWith('data:')) value = cut(value, 32);
@@ -83,7 +94,7 @@ function attrsOf(el: Element): string {
 		if (type === 'checkbox' || type === 'radio') {
 			if (input.checked !== el.hasAttribute('checked'))
 				out.push(input.checked ? ':checked' : ':unchecked');
-		} else if (type !== 'password' && input.value !== (el.getAttribute('value') ?? '')) {
+		} else if (!secret && input.value !== (el.getAttribute('value') ?? '')) {
 			out.push(`:value="${escapeAttr(cut(input.value, MAX_ATTR))}"`);
 		}
 	}

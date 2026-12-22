@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,10 +13,8 @@ export const cacheDir = (env: NodeJS.ProcessEnv = process.env) =>
 /** Names a certificate served on `address` may carry: only that address, so no client learns the others. */
 export function namesFor(address: string): string[] {
 	const a = address.replace(/^::ffff:/, '');
-	return a === '127.0.0.1' || a === '::1' ? ['localhost', '127.0.0.1'] : [a];
+	return a === '127.0.0.1' || a === '::1' ? ['localhost', '127.0.0.1', '::1'] : [a];
 }
-
-const isIp = (host: string) => /^\d+\.\d+\.\d+\.\d+$/.test(host);
 
 function available(bin: string, probe: string) {
 	try {
@@ -43,7 +42,7 @@ export function ensureCert(hosts: string[], dir = cacheDir()): Cert {
 				stdio: 'ignore',
 			});
 		else if (available('openssl', 'version')) {
-			const san = names.map((h) => (isIp(h) ? `IP:${h}` : `DNS:${h}`)).join(',');
+			const san = names.map((h) => (isIP(h) ? `IP:${h}` : `DNS:${h}`)).join(',');
 			execFileSync(
 				'openssl',
 				['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '825']

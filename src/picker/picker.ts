@@ -21,6 +21,7 @@ import {
 } from './protocol.ts';
 import { createRuler } from './ruler.ts';
 import { createShow, type Show } from './show.ts';
+import { isTyping, keyTarget } from './typing.ts';
 
 export { isChildMessage, isParentMessage, YUBI } from './protocol.ts';
 export type { ChildMessage, Frame, MeasurePair, ParentMessage, Pin, Target, Unmarked, Viewport };
@@ -58,7 +59,6 @@ export type PickerHandle = {
 
 type Picked = { el: Element; info: Target };
 
-const TYPING = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
 const ACCENT = '#f0883e';
 const INK = '#111';
 const MONO = 'ui-monospace, "JetBrains Mono", "SF Mono", monospace';
@@ -228,8 +228,7 @@ export function createPicker(options: PickerOptions): PickerHandle {
 
 	function onKey(e: KeyboardEvent) {
 		if (e.key === 'Escape') return back();
-		const typing = (e.target as Element | null)?.closest?.(TYPING);
-		if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+		if (isTyping(keyTarget(e)) || e.metaKey || e.ctrlKey || e.altKey) return;
 		if (e.key === 'c' || e.key === 'C') {
 			e.preventDefault();
 			setPicking(!picking);

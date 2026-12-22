@@ -1,7 +1,6 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import {
 	accessSync,
-	appendFileSync,
 	constants,
 	existsSync,
 	mkdirSync,
@@ -9,8 +8,9 @@ import {
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
-import { createServer as createHttpServer, type Server } from 'node:http';
-import { type AddressInfo, createServer as createNetServer } from 'node:net';
+import { createServer as createHttpServer, request as httpRequest, type Server } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { type AddressInfo, createServer as createNetServer, isIPv6 } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { createSecureContext, type SecureContext, TLSSocket } from 'node:tls';
 import { cacheDir, ensureCert, namesFor } from './cert.ts';
@@ -40,6 +40,8 @@ export type DevOptions = {
 	lookTimeout?: number;
 	/** Skip the look channel and its state file. */
 	noLook?: boolean;
+	/** Stops a start-up that is still under way, and the dev command with it. */
+	signal?: AbortSignal;
 };
 
 export const STATE_DIR = '.yubisashi';
@@ -72,22 +74,11 @@ export function readDevState(cwd: string): DevState | null {
 	}
 }
 
-function excludeFromGit(cwd: string) {
-	const info = join(cwd, '.git', 'info');
-	if (!existsSync(join(cwd, '.git'))) return;
-	try {
-		mkdirSync(info, { recursive: true });
-		const file = join(info, 'exclude');
-		const current = existsSync(file) ? readFileSync(file, 'utf8') : '';
-		if (current.split('\n').some((l) => l.trim() === `${STATE_DIR}/`)) return;
-		appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${STATE_DIR}/\n`);
-	} catch {}
-}
-
 function writeDevState(cwd: string, state: DevState) {
 	mkdirSync(join(cwd, STATE_DIR), { recursive: true });
+	const ignore = join(cwd, STATE_DIR, '.gitignore');
+	if (!existsSync(ignore)) writeFileSync(ignore, '*\n');
 	writeFileSync(statePath(cwd), `${JSON.stringify(state, null, '\t')}\n`, { mode: 0o600 });
-	excludeFromGit(cwd);
 }
 
 function removeDevState(cwd: string, token: string) {
@@ -178,17 +169,33 @@ export const killTree = (child: ChildProcess | null, signal: NodeJS.Signals = 'S
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitReachable(target: URL, timeout: number) {
+/** Any answer counts, over a self-signed certificate too: the proxy accepts the same. */
+const probe = (target: URL) =>
+	new Promise<void>((resolve, reject) => {
+		const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
+		const req = send(target, { rejectUnauthorized: false, timeout: 2000 }, (res) => {
+			res.destroy();
+			resolve();
+		});
+		req.on('timeout', () => req.destroy(new Error('no answer within 2s')));
+		req.on('error', reject);
+		req.end();
+	});
+
+async function waitReachable(target: URL, timeout: number, signal?: AbortSignal) {
 	const deadline = Date.now() + timeout;
-	while (Date.now() < deadline) {
+	let last = '';
+	while (Date.now() < deadline && !signal?.aborted) {
 		try {
-			await fetch(target, { redirect: 'manual', signal: AbortSignal.timeout(2000) });
-			return;
-		} catch {
+			return await probe(target);
+		} catch (err) {
+			last = (err as Error).message || String((err as NodeJS.ErrnoException).code);
 			await sleep(250);
 		}
 	}
-	throw new Error(`yubisashi: ${target.origin} did not answer within ${timeout}ms`);
+	throw new Error(
+		`yubisashi: ${target.origin} did not answer within ${timeout}ms${last && ` (${last})`}`,
+	);
 }
 
 function startChild(command: string[], cwd: string, out: NodeJS.WritableStream | null) {
@@ -218,10 +225,14 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 /** URLs to print: the advertised name if given, else the bound address; never a scan of the machine's interfaces. */
 export function reachableUrls(host: string, port: number, scheme: string, advertise?: string) {
 	const name = advertise || (WILDCARD.has(host) || LOOPBACK.has(host) ? 'localhost' : host);
-	return [`${scheme}://${name}:${port}/`];
+	return [`${scheme}://${isIPv6(name) ? `[${name}]` : name}:${port}/`];
 }
 
 export type TlsFiles = { key: Buffer; cert: Buffer };
+
+/** Where the CLI on this machine reaches a server bound to `address`. */
+const localAddress = (address: string) =>
+	address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '::1' : address;
 
 /** TLS in front of `app`: the caller's certificate, else a generated one per local address naming only that address. */
 function tlsListener(
@@ -277,88 +288,49 @@ export async function startDev(options: DevOptions): Promise<DevHandle> {
 	if (!origins.length)
 		throw new Error('yubisashi: --parent-origin (or YUBI_PARENT_ORIGIN) is required');
 
-	const { child, detected } = startChild(command, cwd, childOutput);
-	const exited = new Promise<never>((_, reject) =>
-		child?.on('exit', (code) => reject(new Error(`yubisashi: dev command exited with ${code}`))),
-	);
-	let targetUrl = options.target;
-	if (!targetUrl) {
-		const found = child
-			? await Promise.race([detected, sleep(detectTimeout).then(() => null)])
-			: null;
-		targetUrl = found ?? FALLBACK_TARGET;
-		log(
-			found
-				? `yubisashi: target ${found} (from dev server output)`
-				: `yubisashi: target ${targetUrl}`,
-		);
-	}
-	const target = new URL(targetUrl);
-
-	try {
-		await Promise.race([waitReachable(target, readyTimeout), ...(child ? [exited] : [])]);
-	} catch (err) {
-		killTree(child);
-		throw err;
-	}
-
+	const { signal } = options;
+	const scheme = https ? 'https' : 'http';
 	const lookToken = options.noLook ? undefined : newToken();
-	const proxy = createProxy({
-		target,
-		origins,
-		lookToken,
-		lookTimeout: (options.lookTimeout ?? DEFAULT_LOOK_TIMEOUT / 1000) * 1000,
-	});
-	const app = createHttpServer(proxy.request);
-	app.on('upgrade', proxy.upgrade);
-	const server = https
-		? tlsListener(app, {
-				host,
-				tls: options.tls,
-				advertise: options.advertise,
-				certDir: options.certDir ?? cacheDir(),
-				log,
-			})
-		: app;
-	await new Promise<void>((resolve, reject) => {
-		server.once('error', reject);
-		server.listen(port, host, resolve);
-	});
-	const bound = (server.address() as AddressInfo).port;
 	const cctui = options.cctui && {
 		bin: options.cctui.bin ?? CCTUI_BIN,
 		sessionId: options.cctui.sessionId,
 	};
-	let urls: string[];
-	if (cctui) {
-		try {
-			urls = [await cctuiPreview(cctui.bin, 'open', bound, cctui.sessionId)];
-		} catch (err) {
-			killTree(child);
-			server.close();
-			throw err;
-		}
-	} else urls = reachableUrls(host, bound, https ? 'https' : 'http', options.advertise);
-	if (lookToken)
-		writeDevState(cwd, {
-			scheme: https ? 'https' : 'http',
-			host: WILDCARD.has(host) || LOOPBACK.has(host) ? '127.0.0.1' : host,
-			port: bound,
-			token: lookToken,
-			pid: process.pid,
-		});
+	const { child, detected } = startChild(command, cwd, childOutput);
+	const exited = new Promise<never>((_, reject) =>
+		child?.on('exit', (code) => reject(new Error(`yubisashi: dev command exited with ${code}`))),
+	);
+	const interrupted = new Promise<never>((_, reject) => {
+		const stop = () => reject(new Error('yubisashi: interrupted'));
+		if (signal?.aborted) stop();
+		else signal?.addEventListener('abort', stop, { once: true });
+	});
+	for (const p of [exited, interrupted]) p.catch(() => {});
 
-	let closed = false;
-	const close = async () => {
-		if (closed) return;
-		closed = true;
+	let proxy: ReturnType<typeof createProxy> | undefined;
+	let app: Server | undefined;
+	let server: Server | ReturnType<typeof createNetServer> | undefined;
+	let preview: { port: number; url: Promise<string> } | undefined;
+
+	let closing: Promise<void> | undefined;
+	const close = () => {
+		closing ??= shutDown();
+		return closing;
+	};
+	async function shutDown() {
 		if (lookToken) removeDevState(cwd, lookToken);
-		if (cctui) await cctuiPreview(cctui.bin, 'close', bound, cctui.sessionId).catch(() => {});
 		killTree(child);
-		proxy.close();
-		app.closeAllConnections();
-		await new Promise<void>((r) => server.close(() => r()));
-		if (child && child.exitCode === null && child.signalCode === null)
+		if (cctui && preview) {
+			const { port, url } = preview;
+			const opened = await url.then(
+				() => true,
+				() => false,
+			);
+			if (opened) await cctuiPreview(cctui.bin, 'close', port, cctui.sessionId).catch(() => {});
+		}
+		proxy?.close();
+		app?.closeAllConnections();
+		await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
+		if (child?.pid && child.exitCode === null && child.signalCode === null)
 			await new Promise<void>((r) => {
 				const t = setTimeout(() => {
 					killTree(child, 'SIGKILL');
@@ -369,7 +341,77 @@ export async function startDev(options: DevOptions): Promise<DevHandle> {
 					r();
 				});
 			});
-	};
-	child?.on('exit', () => void close());
-	return { target, urls, port: bound, child, close };
+	}
+
+	async function start(): Promise<DevHandle> {
+		let targetUrl = options.target;
+		if (!targetUrl) {
+			const found = child
+				? await Promise.race([detected, sleep(detectTimeout).then(() => null)])
+				: null;
+			targetUrl = found ?? FALLBACK_TARGET;
+			log(
+				found
+					? `yubisashi: target ${found} (from dev server output)`
+					: `yubisashi: target ${targetUrl}`,
+			);
+		}
+		const target = new URL(targetUrl);
+		await Promise.race([waitReachable(target, readyTimeout, signal), ...(child ? [exited] : [])]);
+		signal?.throwIfAborted();
+
+		proxy = createProxy({
+			target,
+			origins,
+			lookToken,
+			lookTimeout: (options.lookTimeout ?? DEFAULT_LOOK_TIMEOUT / 1000) * 1000,
+			hosts: [host, ...(options.advertise ? [options.advertise] : [])],
+		});
+		app = createHttpServer(proxy.request);
+		app.on('upgrade', proxy.upgrade);
+		const listener = https
+			? tlsListener(app, {
+					host,
+					tls: options.tls,
+					advertise: options.advertise,
+					certDir: options.certDir ?? cacheDir(),
+					log,
+				})
+			: app;
+		server = listener;
+		await new Promise<void>((resolve, reject) => {
+			listener.once('error', reject);
+			listener.listen(port, host, resolve);
+		});
+		signal?.throwIfAborted();
+		const bound = listener.address() as AddressInfo;
+		let urls: string[];
+		if (cctui) {
+			preview = {
+				port: bound.port,
+				url: cctuiPreview(cctui.bin, 'open', bound.port, cctui.sessionId),
+			};
+			const url = await preview.url;
+			signal?.throwIfAborted();
+			if (URL.canParse(url)) proxy.addOrigin(url);
+			urls = [url];
+		} else urls = reachableUrls(host, bound.port, scheme, options.advertise);
+		if (lookToken)
+			writeDevState(cwd, {
+				scheme,
+				host: localAddress(bound.address),
+				port: bound.port,
+				token: lookToken,
+				pid: process.pid,
+			});
+		child?.on('exit', () => void close());
+		return { target, urls, port: bound.port, child, close };
+	}
+
+	try {
+		return await Promise.race([start(), interrupted]);
+	} catch (err) {
+		await close();
+		throw err;
+	}
 }

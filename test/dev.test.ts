@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer as createHttpServer, type Server } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, X509Certificate } from 'node:crypto';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest, type Server } from 'node:http';
+import { createServer as createHttpsServer, request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +21,15 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { type Browser, chromium } from 'playwright';
 import { createServer as createVite } from 'vite';
-import { type DevHandle, detectUrl, findCctui, resolveCctui, startDev } from '../dist/dev.js';
+import { ensureCert, namesFor } from '../dist/cert.js';
+import {
+	type DevHandle,
+	detectUrl,
+	findCctui,
+	reachableUrls,
+	resolveCctui,
+	startDev,
+} from '../dist/dev.js';
 import type { ChildMessage } from '../dist/picker/index.js';
 
 const PARENT = 'https://review.example';
@@ -21,6 +37,9 @@ const PICKER_SCRIPT = /<script type="module" src="\/__yubi\/picker\.js"><\/scrip
 const CERT_DIR = fileURLToPath(new URL('../.qa/cert-cache/', import.meta.url));
 const VITE_ROOT = fileURLToPath(new URL('./fixture-vite/', import.meta.url));
 const PAGE = '<!doctype html><html><head><title>up</title></head><body><h1>up</h1></body></html>';
+
+/** What a browser sends when the response becomes a document. */
+const DOCUMENT = { accept: 'text/html', 'sec-fetch-dest': 'document' };
 
 const listen = (server: Server) =>
 	new Promise<string>((r) =>
@@ -122,7 +141,7 @@ describe('http proxy', () => {
 
 	test('injects the picker once, fixes content-length, relaxes frame headers', async () => {
 		const res = await fetch(`${origin}/`, {
-			headers: { accept: 'text/html', origin, referer: `${origin}/from` },
+			headers: { ...DOCUMENT, origin, referer: `${origin}/from` },
 		});
 		const html = await res.text();
 		assert.match(html, PICKER_SCRIPT);
@@ -131,15 +150,30 @@ describe('http proxy', () => {
 		assert.equal(res.headers.get('x-frame-options'), null);
 		assert.equal(
 			res.headers.get('content-security-policy'),
-			`default-src 'self'; frame-ancestors ${PARENT} https://second.example`,
+			`default-src 'self'; frame-ancestors 'self' ${PARENT} https://second.example`,
 		);
 		assert.equal(res.headers.get('x-seen-encoding'), 'identity');
 		assert.equal(res.headers.get('x-seen-origin'), target);
 		assert.equal(res.headers.get('x-seen-referer'), `${target}/from`);
 	});
 
+	test('a page without a policy gets one naming who may frame it', async () => {
+		const res = await fetch(`${origin}/gz`, { headers: DOCUMENT });
+		assert.equal(
+			res.headers.get('content-security-policy'),
+			`frame-ancestors 'self' ${PARENT} https://second.example`,
+		);
+	});
+
+	test('HTML fetched by the app itself passes through untouched', async () => {
+		const res = await fetch(`${origin}/`, {
+			headers: { accept: 'text/html', 'sec-fetch-dest': 'empty' },
+		});
+		assert.equal(await res.text(), PAGE);
+	});
+
 	test('decompresses a gzip upstream that ignores accept-encoding', async () => {
-		const res = await fetch(`${origin}/gz`);
+		const res = await fetch(`${origin}/gz`, { headers: DOCUMENT });
 		assert.equal(res.headers.get('content-encoding'), null);
 		const html = await res.text();
 		assert.match(html, /<h1>up<\/h1>/);
@@ -147,7 +181,7 @@ describe('http proxy', () => {
 	});
 
 	test('loads the hot-reload watcher first in head, before any module', async () => {
-		const html = await (await fetch(`${origin}/`, { headers: { accept: 'text/html' } })).text();
+		const html = await (await fetch(`${origin}/`, { headers: DOCUMENT })).text();
 		assert.match(html, /<head><script src="\/__yubi\/hmr\.js"><\/script><title>/);
 		const watch = await fetch(`${origin}/__yubi/hmr.js`);
 		assert.equal(watch.status, 200);
@@ -158,7 +192,10 @@ describe('http proxy', () => {
 	});
 
 	test('a page that breaks mid-body ends with a 502 instead of hanging', async () => {
-		const res = await fetch(`${origin}/broken`, { signal: AbortSignal.timeout(5000) });
+		const res = await fetch(`${origin}/broken`, {
+			headers: DOCUMENT,
+			signal: AbortSignal.timeout(5000),
+		});
 		assert.equal(res.status, 502);
 		assert.match(await res.text(), /sent a broken page/);
 	});
@@ -183,6 +220,54 @@ describe('http proxy', () => {
 		assert.equal(mod.status, 200);
 		assert.match(await mod.text(), /createPicker/);
 		assert.equal((await fetch(`${origin}/__yubi/picker/../cli.js`)).status, 404);
+	});
+
+	const statusFor = (host: string, headers: Record<string, string> = {}) =>
+		new Promise<number>((resolve, reject) => {
+			const req = httpRequest(
+				{ host: '127.0.0.1', port: dev.port, path: '/', headers: { ...headers, host } },
+				(res) => {
+					res.resume();
+					resolve(res.statusCode ?? 0);
+				},
+			);
+			req.on('upgrade', (res, socket) => {
+				socket.destroy();
+				resolve(res.statusCode ?? 0);
+			});
+			req.on('error', reject);
+			req.end();
+		});
+
+	test('refuses a host name it is not known by, for pages and sockets', async () => {
+		const upgrade = {
+			connection: 'Upgrade',
+			upgrade: 'websocket',
+			'sec-websocket-version': '13',
+			'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+		};
+		assert.equal(await statusFor(`rebind.example:${dev.port}`), 403);
+		assert.equal(await statusFor(`rebind.example:${dev.port}`, upgrade), 403);
+		assert.equal(await statusFor(`localhost:${dev.port}`), 200);
+		assert.equal(await statusFor(`localhost:${dev.port}`, upgrade), 101);
+		assert.equal(await statusFor(`[::1]:${dev.port}`), 200);
+		const named = await proxied(target, { advertise: 'dev.example' });
+		try {
+			const res = await new Promise<number>((resolve, reject) =>
+				httpRequest(
+					{ host: '127.0.0.1', port: named.port, headers: { host: `dev.example:${named.port}` } },
+					(r) => {
+						r.resume();
+						resolve(r.statusCode ?? 0);
+					},
+				)
+					.on('error', reject)
+					.end(),
+			);
+			assert.equal(res, 200);
+		} finally {
+			await named.close();
+		}
 	});
 
 	test('tunnels a WebSocket upgrade with a rewritten host', async () => {
@@ -336,7 +421,13 @@ describe('https', () => {
 			assert.ok(logs.some((l) => /certificate .*cert\.pem \((mkcert|openssl)\)/.test(l)));
 			const html = await new Promise<string>((resolve, reject) =>
 				httpsRequest(
-					{ host: 'localhost', port: dev.port, path: '/', rejectUnauthorized: false },
+					{
+						host: 'localhost',
+						port: dev.port,
+						path: '/',
+						headers: DOCUMENT,
+						rejectUnauthorized: false,
+					},
 					(res) => {
 						let body = '';
 						res.setEncoding('utf8');
@@ -389,12 +480,181 @@ server.listen(0, '127.0.0.1', () => {
 		const pid = dev.child?.pid;
 		assert.ok(pid);
 		assert.match(dev.target.origin, /^http:\/\/localhost:\d+$/);
-		const html = await (await fetch(`http://127.0.0.1:${dev.port}/`)).text();
+		const html = await (await fetch(`http://127.0.0.1:${dev.port}/`, { headers: DOCUMENT })).text();
 		assert.match(html, /child/);
 		assert.match(html, PICKER_SCRIPT);
 		await dev.close();
 		await new Promise((r) => setTimeout(r, 200));
 		assert.throws(() => process.kill(pid, 0), 'child still alive after close');
+	});
+
+	const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+	const scratch = () => mkdtempSync(join(tmpdir(), 'yubi-run-'));
+	const until = async <T>(read: () => T | null | undefined | false, what: string) => {
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			const value = read();
+			if (value) return value;
+			if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
+			await new Promise((r) => setTimeout(r, 50));
+		}
+	};
+	const alive = (pid: number) => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const run = (dir: string, script: string) => {
+		const child = spawn(
+			process.execPath,
+			[CLI, 'dev', '--no-cctui', '--http', '--port', '0', '--parent-origin', PARENT].concat([
+				'--',
+				process.execPath,
+				'-e',
+				script,
+			]),
+			{ cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] },
+		);
+		let out = '';
+		child.stdout.on('data', (c) => (out += c));
+		child.stderr.on('data', (c) => (out += c));
+		const code = new Promise<number | null>((r) => child.on('exit', (c) => r(c)));
+		return { child, code, out: () => out };
+	};
+	const pidFile = "require('node:fs').writeFileSync('pid', String(process.pid));";
+	const SERVES = `${pidFile}
+const s = require('node:http').createServer((q, r) => r.end('ok'));
+s.listen(0, '127.0.0.1', () => console.log('http://localhost:' + s.address().port + '/'));`;
+	const pidIn = (dir: string) =>
+		until(
+			() => existsSync(join(dir, 'pid')) && Number(readFileSync(join(dir, 'pid'), 'utf8')),
+			'the dev command started',
+		);
+
+	test('Ctrl-C during start-up stops the dev command too', async () => {
+		const dir = scratch();
+		const cli = run(dir, `${pidFile} setInterval(() => {}, 1000);`);
+		const pid = await pidIn(dir);
+		cli.child.kill('SIGINT');
+		assert.equal(await cli.code, 130);
+		await until(() => !alive(pid), 'the dev command ended');
+	});
+
+	test('the exit code tells a signal from a dev command that ended', async () => {
+		const dir = scratch();
+		const cli = run(dir, `${SERVES} process.on('SIGTERM', () => process.exit(0));`);
+		await until(() => existsSync(join(dir, '.yubisashi/dev.json')), 'yubi dev is up');
+		cli.child.kill('SIGTERM');
+		assert.equal(await cli.code, 143);
+
+		const other = scratch();
+		const ended = run(other, SERVES);
+		await until(() => existsSync(join(other, '.yubisashi/dev.json')), 'yubi dev is up');
+		process.kill(await pidIn(other), 'SIGKILL');
+		assert.equal(await ended.code, 137);
+	});
+
+	test('a start-up that fails after the dev command is up leaves nothing running', async () => {
+		const dir = scratch();
+		writeFileSync(join(dir, '.yubisashi'), 'a file where the state directory should go');
+		await assert.rejects(
+			startDev({
+				command: [process.execPath, '-e', SERVES],
+				cwd: dir,
+				origins: [PARENT],
+				port: 0,
+				https: false,
+				childOutput: null,
+			}),
+		);
+		const pid = await pidIn(dir);
+		await until(() => !alive(pid), 'the dev command ended');
+	});
+
+	test('the state directory ignores itself in any repository layout', async () => {
+		const repo = scratch();
+		execFileSync('git', ['init', '-q', repo]);
+		const dir = join(repo, 'apps', 'web');
+		mkdirSync(dir, { recursive: true });
+		const upstream = upstreamServer();
+		const dev = await proxied(await listen(upstream), { cwd: dir });
+		try {
+			assert.ok(existsSync(join(dir, '.yubisashi/dev.json')));
+			const status = execFileSync('git', ['-C', repo, 'status', '--porcelain', '-uall']);
+			assert.equal(status.toString(), '');
+		} finally {
+			await dev.close();
+			upstream.close();
+		}
+	});
+
+	const lookPage = async (dir: string) => {
+		const err: string[] = [];
+		const { look } = await import('../dist/look-cli.js');
+		const res = await look({ cwd: dir } as never, 'page', {}, 1000);
+		if ('message' in res) err.push(res.message);
+		return { code: 'code' in res ? res.code : 0, message: err.join('') };
+	};
+
+	test('yubi look tells a stale state file from a running proxy', async () => {
+		const upstream = upstreamServer();
+		const dir = scratch();
+		const dev = await proxied(await listen(upstream), { cwd: dir });
+		try {
+			const file = join(dir, '.yubisashi/dev.json');
+			const state = JSON.parse(readFileSync(file, 'utf8'));
+			assert.equal((await lookPage(dir)).code, 4, 'the proxy answers: no browser');
+			writeFileSync(file, JSON.stringify({ ...state, token: 'from-another-run' }));
+			const other = await lookPage(dir);
+			assert.equal(other.code, 3);
+			assert.match(other.message, /belongs to another one.*stale/);
+			const dead = spawnSync(process.execPath, ['-e', '']).pid;
+			writeFileSync(file, JSON.stringify({ ...state, pid: dead }));
+			const gone = await lookPage(dir);
+			assert.equal(gone.code, 3);
+			assert.match(gone.message, /its process \d+ is gone/);
+			writeFileSync(file, JSON.stringify(state));
+		} finally {
+			await dev.close();
+			upstream.close();
+		}
+	});
+
+	const hasIpv6 = Object.values(networkInterfaces()).some((all) =>
+		all?.some((i) => i.address === '::1'),
+	);
+	test('yubi look reaches a proxy bound to ::1', { skip: !hasIpv6 }, async () => {
+		const upstream = upstreamServer();
+		const dir = scratch();
+		const dev = await proxied(await listen(upstream), { cwd: dir, host: '::1' });
+		try {
+			assert.equal((await lookPage(dir)).code, 4, 'answered: no browser has the app open');
+		} finally {
+			await dev.close();
+			upstream.close();
+		}
+	});
+
+	test('IPv6 addresses are bracketed in URLs and named as addresses in certificates', async () => {
+		assert.deepEqual(reachableUrls('fd00::5', 4780, 'https'), ['https://[fd00::5]:4780/']);
+		const { cert } = ensureCert(['fd00::5'], CERT_DIR);
+		assert.match(new X509Certificate(cert).subjectAltName ?? '', /IP Address:FD00:0:0:0:0:0:0:5/i);
+		assert.ok(namesFor('::1').includes('::1'));
+	});
+
+	test('a dev server with a self-signed certificate counts as ready', async () => {
+		const { key, cert } = ensureCert(['localhost'], CERT_DIR);
+		const upstream = createHttpsServer({ key, cert }, (_req, res) => res.end('ok'));
+		await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
+		const dev = await proxied(`https://localhost:${(upstream.address() as AddressInfo).port}`, {
+			readyTimeout: 3000,
+			noLook: true,
+		});
+		await dev.close();
+		upstream.close();
 	});
 });
 
@@ -454,13 +714,39 @@ describe('cctui preview', () => {
 			cctui: { sessionId: 'sess-1', bin: join(bin, 'cctui-daemon') },
 		});
 		assert.deepEqual(dev.urls, ['https://cctui-pv-abc123.example.com/']);
-		const res = await fetch(`http://127.0.0.1:${dev.port}/`);
+		const res = await fetch(`http://127.0.0.1:${dev.port}/`, { headers: DOCUMENT });
 		assert.match(await res.text(), PICKER_SCRIPT);
 		await dev.close();
 		assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), [
 			`preview open --port ${dev.port} --session sess-1`,
 			`preview close --port ${dev.port} --session sess-1`,
 		]);
+	});
+
+	test('requests sent under the preview origin reach the app as its own', async () => {
+		const dev = await startDev({
+			target,
+			origins: [PARENT],
+			port: 0,
+			https: false,
+			noLook: true,
+			cctui: { sessionId: 'sess-1', bin: join(bin, 'cctui-daemon') },
+		});
+		try {
+			const preview = 'https://cctui-pv-abc123.example.com';
+			const own = await fetch(`http://127.0.0.1:${dev.port}/`, {
+				headers: { origin: preview, referer: `${preview}/form` },
+			});
+			assert.equal(own.headers.get('x-seen-origin'), target);
+			assert.equal(own.headers.get('x-seen-referer'), `${target}/form`);
+			const foreign = await fetch(`http://127.0.0.1:${dev.port}/`, {
+				headers: { origin: 'https://evil.example', referer: `${preview}.evil.example/` },
+			});
+			assert.equal(foreign.headers.get('x-seen-origin'), 'https://evil.example');
+			assert.equal(foreign.headers.get('x-seen-referer'), `${preview}.evil.example/`);
+		} finally {
+			await dev.close();
+		}
 	});
 
 	test('fails to start when the daemon refuses', async () => {

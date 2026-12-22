@@ -190,6 +190,8 @@ export function createLookChannel(options: LookChannelOptions): LookChannel {
 		sub.grace = setTimeout(() => drop(sub), wait);
 	};
 
+	/** A native EventSource reconnect repeats the `allowed` of its first URL, so a known tab keeps
+	 *  the value it last reported. */
 	const attach = (id: string, res: ServerResponse, allowed: boolean): Subscriber => {
 		const known = subscribers.get(id);
 		if (!known) {
@@ -208,7 +210,6 @@ export function createLookChannel(options: LookChannelOptions): LookChannel {
 		}
 		const stale = known.res;
 		known.res = res;
-		known.allowed = allowed;
 		known.leaving = false;
 		if (known.grace) clearTimeout(known.grace);
 		known.grace = null;

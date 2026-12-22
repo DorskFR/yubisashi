@@ -13,7 +13,6 @@ export type LookContext = {
 };
 
 export type LookClientOptions = Omit<LookContext, 'instance' | 'after'> & {
-	allowed?: boolean;
 	handlers: Record<string, LookHandler>;
 	onServed?: (kind: string, selector?: string) => void;
 	/** Overrides for tests: the endpoint base and the EventSource implementation. */
@@ -41,14 +40,15 @@ const randomId = () => {
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 };
 
-/** Subscribes the framed document to the proxy's request stream and answers each
- *  request with the matching handler; the user's consent gates every request. */
+/** Subscribes the framed document to the proxy's request stream and answers each request with
+ *  the matching handler. It subscribes only once `setAllowed` has told it the user's choice, so
+ *  a request made during a reload waits for that choice instead of being served or refused. */
 export function createLookClient(options: LookClientOptions): LookClient {
 	const { doc, win, root, handlers } = options;
 	const base = options.base ?? '';
 	const ES = options.EventSource ?? (win as Window & typeof globalThis).EventSource;
 	const id = randomId();
-	let allowed = options.allowed ?? true;
+	let allowed: boolean | null = null;
 	let source: EventSource | null = null;
 	let retry: ReturnType<typeof setTimeout> | null = null;
 	let backoff = 1000;
@@ -70,7 +70,7 @@ export function createLookClient(options: LookClientOptions): LookClient {
 
 	const active = () => {
 		const now = Date.now();
-		if (now - lastActive < ACTIVE_EVERY_MS) return;
+		if (allowed === null || now - lastActive < ACTIVE_EVERY_MS) return;
 		lastActive = now;
 		void pushState();
 	};
@@ -111,7 +111,7 @@ export function createLookClient(options: LookClientOptions): LookClient {
 	}
 
 	function connect() {
-		if (destroyed || source) return;
+		if (destroyed || source || allowed === null) return;
 		const es = new ES(`${base}${EVENTS}?sub=${id}&allowed=${allowed ? 1 : 0}`);
 		source = es;
 		es.onopen = () => {
@@ -129,7 +129,9 @@ export function createLookClient(options: LookClientOptions): LookClient {
 
 	function setAllowed(next: boolean) {
 		if (allowed === next) return;
+		const first = allowed === null;
 		allowed = next;
+		if (first) return connect();
 		lastActive = Date.now();
 		void pushState();
 	}
@@ -151,12 +153,11 @@ export function createLookClient(options: LookClientOptions): LookClient {
 	win.addEventListener('pagehide', onHide);
 	win.addEventListener('pageshow', onShow);
 	doc.addEventListener('visibilitychange', onVisible);
-	connect();
 
 	return {
 		setAllowed,
 		get allowed() {
-			return allowed;
+			return allowed === true;
 		},
 		get connected() {
 			return source !== null && source.readyState === source.OPEN;

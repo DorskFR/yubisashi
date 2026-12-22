@@ -1,12 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { type IncomingMessage, request, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { connect, type Socket } from 'node:net';
+import { connect, isIP, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
-import { bootstrap, CSP_HEADERS, injectFirstScript, injectScript, relaxCsp } from './frame.ts';
+import {
+	bootstrap,
+	CSP_HEADERS,
+	frameAncestors,
+	injectFirstScript,
+	injectScript,
+	isNavigation,
+	relaxCsp,
+} from './frame.ts';
 import { createLookChannel, type LookChannel } from './look.ts';
 import { HMR_WATCH_JS, HMR_WATCH_PATH } from './picker/hmr-watch.ts';
 
@@ -30,12 +38,16 @@ export type ProxyOptions = {
 	/** Token the CLI must present on `POST /__yubi/look`; without it there is no look channel. */
 	lookToken?: string;
 	lookTimeout?: number;
+	/** Names the proxy is reached under, besides loopback and IP addresses. */
+	hosts?: string[];
 };
 
 export type Proxy = {
 	request: (req: IncomingMessage, res: ServerResponse) => void;
 	upgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 	look: LookChannel | null;
+	/** Another origin the browser knows this proxy by, e.g. a tunnel in front of it. */
+	addOrigin: (url: string) => void;
 	close: () => void;
 };
 
@@ -46,14 +58,23 @@ const selfOrigin = (req: IncomingMessage) => {
 
 const acceptsHtml = (req: IncomingMessage) => (req.headers.accept ?? '').includes('text/html');
 
-function requestHeaders(req: IncomingMessage, target: URL, self: string) {
+const hostName = (host: string) =>
+	host
+		.replace(/:\d+$/, '')
+		.replace(/^\[(.*)\]$/, '$1')
+		.toLowerCase();
+
+function requestHeaders(req: IncomingMessage, target: URL, own: string[]) {
 	const headers: Record<string, string | string[] | undefined> = {
 		...req.headers,
 		host: target.host,
 	};
-	if (headers.origin === self) headers.origin = target.origin;
-	if (typeof headers.referer === 'string' && headers.referer.startsWith(self))
-		headers.referer = target.origin + headers.referer.slice(self.length);
+	if (typeof headers.origin === 'string' && own.includes(headers.origin))
+		headers.origin = target.origin;
+	const { referer } = headers;
+	const from =
+		typeof referer === 'string' && own.find((o) => referer === o || referer.startsWith(`${o}/`));
+	if (from) headers.referer = target.origin + (referer as string).slice(from.length);
 	if (acceptsHtml(req)) headers['accept-encoding'] = 'identity';
 	return headers;
 }
@@ -79,6 +100,8 @@ function responseHeaders(
 		const value = out[name];
 		if (typeof value === 'string') out[name] = relaxCsp(value, origins);
 	}
+	if (!out['content-security-policy'] && (out['content-type'] ?? '').includes('text/html'))
+		out['content-security-policy'] = frameAncestors(origins);
 	if (typeof out.location === 'string' && out.location.startsWith(target.origin))
 		out.location = out.location.slice(target.origin.length) || '/';
 	if (self.startsWith('https:') && out['set-cookie'])
@@ -152,13 +175,29 @@ function fail(res: ServerResponse, message: string) {
 	res.end(`yubisashi: ${message}`);
 }
 
-export function createProxy({ target, origins, lookToken, lookTimeout }: ProxyOptions): Proxy {
+export function createProxy(options: ProxyOptions): Proxy {
+	const { target, origins, lookToken, lookTimeout } = options;
 	const send = target.protocol === 'https:' ? httpsRequest : request;
 	const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
 	const tunnels = new Set<Duplex>();
 	const look = lookToken ? createLookChannel({ token: lookToken, timeout: lookTimeout }) : null;
 
+	const publicOrigins = new Set<string>();
+	const names = new Set(['localhost', target.hostname, ...(options.hosts ?? [])].map(hostName));
+
+	/** A DNS-rebinding page reaches this proxy under its own name, never under an address. */
+	const knownHost = (req: IncomingMessage) => {
+		if (req.headers.host === undefined) return true;
+		const name = hostName(req.headers.host);
+		return names.has(name) || name.endsWith('.localhost') || isIP(name) !== 0;
+	};
+
 	const proxyRequest = (req: IncomingMessage, res: ServerResponse) => {
+		if (!knownHost(req)) {
+			res.writeHead(403, { 'content-type': 'text/plain' });
+			res.end(`yubisashi: unknown host ${req.headers.host}; pass its name with --advertise\n`);
+			return;
+		}
 		const pathname = (req.url ?? '/').split('?')[0] ?? '/';
 		if (pathname === PICKER_PATH || pathname.startsWith(MODULE_PREFIX)) {
 			void servePicker(pathname, res, origins, look !== null);
@@ -185,13 +224,13 @@ export function createProxy({ target, origins, lookToken, lookTimeout }: ProxyOp
 				port,
 				method: req.method,
 				path: req.url,
-				headers: requestHeaders(req, target, self),
+				headers: requestHeaders(req, target, [self, ...publicOrigins]),
 				rejectUnauthorized: false,
 			},
 			(up) => {
 				const headers = responseHeaders(up.headers, target, self, origins);
 				const status = up.statusCode ?? 502;
-				if (!(headers['content-type'] ?? '').includes('text/html')) {
+				if (!isNavigation(req.headers) || !(headers['content-type'] ?? '').includes('text/html')) {
 					res.writeHead(status, headers);
 					up.on('aborted', () => res.destroy());
 					up.on('error', () => res.destroy());
@@ -226,13 +265,20 @@ export function createProxy({ target, origins, lookToken, lookTimeout }: ProxyOp
 	};
 
 	const proxyUpgrade = (req: IncomingMessage, client: Duplex, head: Buffer) => {
+		if (!knownHost(req)) {
+			client.on('error', () => client.destroy());
+			client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+			return;
+		}
 		const upstream: Socket =
 			target.protocol === 'https:'
 				? tlsConnect({ host: target.hostname, port, rejectUnauthorized: false })
 				: connect(port, target.hostname);
 		upstream.once(target.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
 			const lines = [`${req.method} ${req.url} HTTP/1.1`];
-			for (const [key, value] of Object.entries(requestHeaders(req, target, selfOrigin(req))))
+			for (const [key, value] of Object.entries(
+				requestHeaders(req, target, [selfOrigin(req), ...publicOrigins]),
+			))
 				for (const v of Array.isArray(value) ? value : [value])
 					if (v !== undefined) lines.push(`${key}: ${v}`);
 			upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
@@ -255,6 +301,11 @@ export function createProxy({ target, origins, lookToken, lookTimeout }: ProxyOp
 		request: proxyRequest,
 		upgrade: proxyUpgrade,
 		look,
+		addOrigin: (url) => {
+			const { origin, hostname } = new URL(url);
+			publicOrigins.add(origin);
+			names.add(hostName(hostname));
+		},
 		close: () => {
 			look?.close();
 			for (const socket of tunnels) socket.destroy();

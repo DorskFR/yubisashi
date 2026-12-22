@@ -1,3 +1,5 @@
+import type { IncomingHttpHeaders } from 'node:http';
+
 export const CSP_HEADERS = ['content-security-policy', 'content-security-policy-report-only'];
 
 export function parentOrigins(
@@ -13,13 +15,46 @@ export function parentOrigins(
 		.map((s) => new URL(s).origin);
 }
 
+export const frameAncestors = (origins: string[], existing: string[] = []) =>
+	`frame-ancestors ${[...new Set(["'self'", ...existing, ...origins])].join(' ')}`;
+
+/** Adds `origins` to who may frame the page. Repeated CSP headers arrive joined by commas, and
+ *  the browser enforces each of those policies, so each one is widened. */
 export function relaxCsp(value: string, origins: string[]): string {
-	const directives = value
-		.split(';')
-		.map((d) => d.trim())
-		.filter(Boolean);
-	const kept = directives.filter((d) => !/^frame-ancestors\b/i.test(d));
-	return [...kept, `frame-ancestors ${origins.join(' ')}`].join('; ');
+	const policies = value
+		.split(',')
+		.map((policy) =>
+			policy
+				.split(';')
+				.map((d) => d.trim())
+				.filter(Boolean),
+		)
+		.filter((policy) => policy.length);
+	let found = false;
+	const relaxed = policies.map((policy) => {
+		const own = policy.find((d) => /^frame-ancestors(\s|$)/i.test(d));
+		if (own === undefined) return policy;
+		found = true;
+		const sources = own
+			.split(/\s+/)
+			.slice(1)
+			.filter((s) => s.toLowerCase() !== "'none'");
+		return [...policy.filter((d) => d !== own), frameAncestors(origins, sources)];
+	});
+	if (!found) {
+		const [first = [], ...rest] = relaxed;
+		return [[...first, frameAncestors(origins)], ...rest].map((p) => p.join('; ')).join(', ');
+	}
+	return relaxed.map((p) => p.join('; ')).join(', ');
+}
+
+/** Whether the response becomes a document; fetched HTML fragments must stay untouched. */
+export function isNavigation(headers: IncomingHttpHeaders): boolean {
+	const dest = headers['sec-fetch-dest'];
+	if (typeof dest === 'string') return /^(document|iframe|frame)$/.test(dest);
+	const mode = headers['sec-fetch-mode'];
+	if (typeof mode === 'string' && mode !== 'navigate') return false;
+	return (headers.accept ?? '').includes('text/html');
 }
 
 const pageNonce = (html: string) => html.match(/<script[^>]*\snonce="([^"]+)"/i)?.[1];
@@ -45,11 +80,20 @@ export function injectScript(html: string, src: string): string {
 	return html + tag;
 }
 
+/** A frame nested inside the app has a same-origin parent; the panel is another origin, whose
+ *  location throws. Only the document the panel frames gets a picker. */
 export const bootstrap = (
 	pickerModule: string,
 	origins: string[],
 	extra: { look?: boolean } = {},
 ) =>
 	`import { createPicker } from ${JSON.stringify(pickerModule)};
-if (window.parent !== window) createPicker({ parentOrigin: ${JSON.stringify(origins)}${extra.look ? ', look: true' : ''} });
+const nested = () => {
+	try {
+		return window.parent.location.origin === window.location.origin;
+	} catch {
+		return false;
+	}
+};
+if (window.parent !== window && !nested()) createPicker({ parentOrigin: ${JSON.stringify(origins)}${extra.look ? ', look: true' : ''} });
 `;

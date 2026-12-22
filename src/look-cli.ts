@@ -113,6 +113,17 @@ const errorOf = (body: unknown) =>
 		? (body as { error: string }).error
 		: '';
 
+/** False only when the process is known to be gone; EPERM means it runs as someone else. */
+function isAlive(pid: number): boolean {
+	if (!(pid > 0)) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+	}
+}
+
 /** Sends one request and turns the proxy's answer into data or a `{ code, message }` failure. */
 export async function look(
 	io: LookIo,
@@ -126,13 +137,20 @@ export async function look(
 			code: EXIT.noDev,
 			message: `no \`yubi dev\` running here: ${STATE_DIR}/${STATE_FILE} not found in ${io.cwd}`,
 		};
+	const at = `${state.scheme}://${state.host.includes(':') ? `[${state.host}]` : state.host}:${state.port}`;
+	const stale = `remove ${STATE_DIR}/${STATE_FILE} if it is stale`;
+	if (!isAlive(state.pid))
+		return {
+			code: EXIT.noDev,
+			message: `no \`yubi dev\` running here: its process ${state.pid} is gone; ${stale}`,
+		};
 	let reply: Reply;
 	try {
 		reply = await lookRequest(state, kind, args, timeoutMs);
 	} catch (err) {
 		return {
 			code: EXIT.noDev,
-			message: `no \`yubi dev\` running here: ${state.scheme}://${state.host}:${state.port} did not answer (${(err as Error).message}); remove ${STATE_DIR}/${STATE_FILE} if it is stale`,
+			message: `no \`yubi dev\` running here: ${at} did not answer (${(err as Error).message}); ${stale}`,
 		};
 	}
 	const error = errorOf(reply.body);
@@ -152,6 +170,11 @@ export async function look(
 			};
 		case 504:
 			return { code: EXIT.timeout, message: `the browser did not answer: ${error}` };
+		case 401:
+			return {
+				code: EXIT.noDev,
+				message: `no \`yubi dev\` running here: ${at} belongs to another one (${error}); ${stale}`,
+			};
 		case 403:
 			return { code: EXIT.refused, message: error || 'the user has turned looking off' };
 		default:

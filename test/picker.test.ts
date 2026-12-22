@@ -251,6 +251,38 @@ test('C while typing in the app is left alone', async () => {
 	await page.frameLocator('#app').locator('#note').blur();
 });
 
+test('C typed into a shadow-DOM or plaintext-only field is left alone', async () => {
+	await app.evaluate(() => {
+		const host = document.createElement('div');
+		host.id = 'typing';
+		host.attachShadow({ mode: 'open' }).innerHTML = '<input>';
+		const plain = document.createElement('div');
+		plain.id = 'plaintext';
+		plain.setAttribute('contenteditable', 'plaintext-only');
+		document.body.append(host, plain);
+		host.shadowRoot?.querySelector('input')?.focus();
+	});
+	await page.keyboard.type('cr');
+	assert.equal(await picking(), false);
+	const typed = await app.evaluate(() => {
+		const input = document.getElementById('typing')?.shadowRoot?.querySelector('input');
+		const value = input?.value;
+		document.getElementById('plaintext')?.focus();
+		return value;
+	});
+	assert.equal(typed, 'cr');
+	await page.keyboard.type('c');
+	assert.equal(await picking(), false);
+	const plain = await app.evaluate(() => {
+		const el = document.getElementById('plaintext');
+		const text = el?.textContent;
+		el?.remove();
+		document.getElementById('typing')?.remove();
+		return text;
+	});
+	assert.equal(plain, 'c');
+});
+
 test('pins follow the given selectors, open their thread on click, and stick to picked elements', async () => {
 	await app.evaluate(() => window.scrollTo(0, 0));
 	await send({ type: 'pins:set', pins: [{ id: 1, selector: 'button.retry' }] });
