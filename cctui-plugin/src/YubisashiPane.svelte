@@ -267,7 +267,7 @@
 	.activity {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: var(--sp-0-5);
 		margin: 0;
 		padding: var(--sp-1) var(--sp-2);
 		list-style: none;
