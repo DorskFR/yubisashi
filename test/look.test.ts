@@ -754,10 +754,6 @@ describe('look consent', () => {
 		assert.deepEqual(events[0], { yubi: 1, type: 'look:served', kind: 'page' });
 	});
 
-	const subscribed = () =>
-		app.evaluate(() =>
-			performance.getEntriesByType('resource').some((e) => e.name.includes('/__yubi/look/events')),
-		);
 	const reload = async () => {
 		await app.evaluate(() => {
 			(window as { old?: boolean }).old = true;
@@ -777,8 +773,9 @@ describe('look consent', () => {
 		});
 		try {
 			await reload();
-			await new Promise((r) => setTimeout(r, 1500));
-			assert.equal(await subscribed(), false);
+			const early = await yubi(dir, 'page');
+			assert.equal(early.code, 4, `${early.stdout}${early.stderr}`);
+			assert.match(early.stderr, /no browser has the app open/);
 			await send({ type: 'look:allow', allowed: false });
 			await new Promise((r) => setTimeout(r, 300));
 			const refused = await yubi(dir, 'page');
