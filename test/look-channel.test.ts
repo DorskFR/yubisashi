@@ -248,6 +248,24 @@ describe('look channel liveness', () => {
 		}
 	});
 
+	test('a native reconnect with a stale URL keeps the last reported consent', async () => {
+		await tick(3100);
+		const tab = subscribe('tab-h');
+		await tab.ready;
+		await tick(50);
+		assert.equal((await state('tab-h', { allowed: false })).status, 204);
+		const again = subscribe('tab-h');
+		await again.ready;
+		await tick(50);
+		try {
+			assert.equal((await ask('page')).status, 403);
+		} finally {
+			tab.cut();
+			again.cut();
+			await tick(1700);
+		}
+	});
+
 	test('with no tab seen recently, a request fails at once', async () => {
 		await tick(3100);
 		const started = Date.now();

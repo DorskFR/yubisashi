@@ -17,8 +17,11 @@ const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const HARNESS = `<!doctype html><html><body style="margin:0">
 	<script>
 		window.messages = [];
+		window.consent = true;
 		addEventListener('message', (e) => {
-			if (e.source === document.getElementById('app')?.contentWindow) window.messages.push(e.data);
+			if (e.source !== document.getElementById('app')?.contentWindow) return;
+			window.messages.push(e.data);
+			if (e.data.type === 'route' && window.consent !== null) window.send({ type: 'look:allow', allowed: window.consent });
 		});
 		window.frameApp = (src) => {
 			const f = document.createElement('iframe');
@@ -27,7 +30,10 @@ const HARNESS = `<!doctype html><html><body style="margin:0">
 			f.style.cssText = 'display:block;width:1000px;height:700px;border:0';
 			document.body.append(f);
 		};
-		window.send = (m) => document.getElementById('app').contentWindow.postMessage({ yubi: 1, ...m }, '*');
+		window.send = (m) => {
+			if (m.type === 'look:allow') window.consent = m.allowed;
+			document.getElementById('app').contentWindow.postMessage({ yubi: 1, ...m }, '*');
+		};
 	</script></body></html>`;
 
 type Run = { code: number; stdout: string; stderr: string };
@@ -130,7 +136,7 @@ async function frameApp() {
 }
 
 describe('look transport', () => {
-	test('yubi dev leaves a state file with the port and a token, excluded from git', () => {
+	test('yubi dev leaves a state file with the port and a token', () => {
 		const state = JSON.parse(readFileSync(join(dir, '.yubisashi', 'dev.json'), 'utf8'));
 		assert.equal(state.port, dev.port);
 		assert.equal(state.scheme, 'http');
@@ -521,6 +527,11 @@ describe('yubi show', () => {
 			(await highlights()).map((h) => h.id),
 			['1', '2', '3'],
 		);
+		await cli(dir, 'show', '--clear');
+		const after = await cli(dir, 'show', 'h1', '--json');
+		assert.equal(JSON.parse(after.stdout).shown[0].n, 4, 'a number is never used twice');
+		await cli(dir, 'show', 'button.retry');
+		await cli(dir, 'show', 'p.line[data-i="3"]');
 		const cleared = await cli(dir, 'show', '--clear');
 		assert.equal(cleared.code, 0, cleared.stderr);
 		assert.equal(cleared.stdout.trim(), 'cleared 3 highlights');
@@ -632,6 +643,28 @@ describe('yubi go', () => {
 		}
 	});
 
+	test('refuses while the user is typing unsaved text inside a shadow root', async () => {
+		const toA = await cli(dir, 'go', '/a');
+		assert.equal(toA.code, 0, toA.stderr);
+		await app.evaluate(() => {
+			const host = document.createElement('div');
+			host.id = 'shadow-field';
+			host.attachShadow({ mode: 'open' }).innerHTML = '<input>';
+			document.body.append(host);
+			const input = host.shadowRoot?.querySelector('input') as HTMLInputElement;
+			input.focus();
+			input.value = 'half a sentence';
+		});
+		try {
+			const run = await cli(dir, 'go', '/b');
+			assert.notEqual(run.code, 0);
+			assert.match(run.stderr, /user is busy: typing in #shadow-field/);
+			assert.equal(await route(), '/a');
+		} finally {
+			await app.evaluate(() => document.getElementById('shadow-field')?.remove());
+		}
+	});
+
 	test('with the switch off, go errors and the route does not change', async () => {
 		const toA = await cli(dir, 'go', '/a');
 		assert.equal(toA.code, 0, toA.stderr);
@@ -663,6 +696,35 @@ describe('yubi go', () => {
 	});
 });
 
+describe('selectors', () => {
+	test('every reported selector matches one element, also with repeated test ids', async () => {
+		await app.evaluate(() => {
+			const list = document.createElement('section');
+			list.id = 'cards';
+			list.innerHTML = [1, 2, 3]
+				.map((n) => `<div data-testid="card"><b data-testid="price">${n}</b></div>`)
+				.join('');
+			document.body.append(list);
+		});
+		try {
+			const run = await yubi(dir, 'dom', '[data-testid="price"]');
+			const listed = /first: (.*)$/m.exec(run.stdout + run.stderr)?.[1]?.split(', ') ?? [];
+			assert.equal(listed.length, 3, run.stdout + run.stderr);
+			const texts = await app.evaluate(
+				(all) =>
+					all.map((s) => {
+						const found = document.querySelectorAll(s);
+						return found.length === 1 ? found[0]?.textContent : `${found.length} matches`;
+					}),
+				listed,
+			);
+			assert.deepEqual(texts, ['1', '2', '3']);
+		} finally {
+			await app.evaluate(() => document.getElementById('cards')?.remove());
+		}
+	});
+});
+
 describe('look consent', () => {
 	test('with the switch off, look page exits non-zero with the refusal', async () => {
 		await send({ type: 'look:allow', allowed: false });
@@ -690,6 +752,87 @@ describe('look consent', () => {
 		const events = (await served()).slice(before);
 		assert.equal(events.length, 2);
 		assert.deepEqual(events[0], { yubi: 1, type: 'look:served', kind: 'page' });
+	});
+
+	const subscribed = () =>
+		app.evaluate(() =>
+			performance.getEntriesByType('resource').some((e) => e.name.includes('/__yubi/look/events')),
+		);
+	const reload = async () => {
+		await app.evaluate(() => {
+			(window as { old?: boolean }).old = true;
+			location.reload();
+		});
+		await app.waitForFunction(
+			() =>
+				!(window as { old?: boolean }).old &&
+				document.readyState === 'complete' &&
+				!!document.querySelector('[data-yubi="root"]'),
+		);
+	};
+
+	test('a reloaded page serves nothing until the pane has sent the consent', async () => {
+		await page.evaluate(() => {
+			(window as { consent?: boolean | null }).consent = null;
+		});
+		try {
+			await reload();
+			await new Promise((r) => setTimeout(r, 1500));
+			assert.equal(await subscribed(), false);
+			await send({ type: 'look:allow', allowed: false });
+			await new Promise((r) => setTimeout(r, 300));
+			const refused = await yubi(dir, 'page');
+			assert.match(refused.stderr, /the user has turned looking off/);
+		} finally {
+			await send({ type: 'look:allow', allowed: true });
+			await new Promise((r) => setTimeout(r, 300));
+		}
+		const run = await yubi(dir, 'page');
+		assert.equal(run.code, 0, run.stderr);
+	});
+
+	test('a same-origin iframe inside the app gets no picker of its own', async () => {
+		await app.evaluate(async () => {
+			const f = document.createElement('iframe');
+			f.id = 'nested';
+			f.src = '/a';
+			const loaded = new Promise((r) => f.addEventListener('load', r, { once: true }));
+			document.body.append(f);
+			await loaded;
+		});
+		try {
+			await new Promise((r) => setTimeout(r, 1000));
+			const nested = await app.evaluate(() => {
+				const f = document.getElementById('nested') as HTMLIFrameElement;
+				return {
+					path: f.contentWindow?.location.pathname,
+					picker: !!f.contentDocument?.querySelector('[data-yubi="root"]'),
+				};
+			});
+			assert.deepEqual(nested, { path: '/a', picker: false });
+		} finally {
+			await app.evaluate(() => document.getElementById('nested')?.remove());
+		}
+	});
+
+	test('secret fields are masked in look dom, mirrored value attribute included', async () => {
+		await app.evaluate(() => {
+			const form = document.createElement('form');
+			form.id = 'secrets';
+			form.innerHTML =
+				'<input type="password" value="hunter2"><input autocomplete="cc-number" value="4242424242"><input id="plain" value="visible">';
+			document.body.append(form);
+			(form.children[1] as HTMLInputElement).value = '5555555555';
+		});
+		try {
+			const run = await yubi(dir, 'dom', '#secrets');
+			assert.equal(run.code, 0, run.stderr);
+			assert.doesNotMatch(run.stdout, /hunter2|4242424242|5555555555/);
+			assert.match(run.stdout, /value="•••"/);
+			assert.match(run.stdout, /value="visible"/);
+		} finally {
+			await app.evaluate(() => document.getElementById('secrets')?.remove());
+		}
 	});
 
 	test('a plain tab on the preview URL never subscribes', async () => {

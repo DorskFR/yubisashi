@@ -39,34 +39,42 @@ const SCOPED_CLASS = /^(svelte|s)-[\w-]{5,}$/;
 const HOOK_ATTRS = ['data-testid', 'data-verb', 'data-test'];
 const KEPT_ATTRS = ['role', 'aria-label', 'href', 'name', 'type', 'title', 'alt'];
 
+const READABLE_PARTS = 6;
+
+/** A selector that matches only `el` in its document or shadow root: the shortest path from a
+ *  test hook or id that is unique, else the path up to where it becomes unique. */
 export function selectorOf(el: Element): string {
-	const doc = el.ownerDocument;
+	const scope = el.getRootNode() as Document | ShadowRoot | Element;
 	const parts: string[] = [];
+	const unique = () => {
+		let count = 0;
+		for (const match of scope.querySelectorAll(parts.join(' > ')))
+			if (!match.closest('[data-yubi="root"]') && ++count > 1) return false;
+		return count === 1;
+	};
 	for (
 		let node: Element | null = el;
-		node && node.nodeType === 1 && node !== doc.documentElement;
+		node && node !== el.ownerDocument.documentElement;
 		node = node.parentElement
 	) {
-		for (const attr of HOOK_ATTRS) {
-			const value = node.getAttribute(attr);
-			if (value) {
-				parts.unshift(`[${attr}="${CSS.escape(value)}"]`);
-				return parts.join(' > ');
-			}
+		const { localName } = node;
+		const siblings = [...(node.parentNode?.children ?? [])].filter(
+			(s) => s.localName === localName,
+		);
+		const nth = siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(node) + 1})` : '';
+		const hook = HOOK_ATTRS.find((attr) => node?.getAttribute(attr));
+		let anchor = '';
+		if (hook) anchor = `[${hook}="${CSS.escape(node.getAttribute(hook) ?? '')}"]`;
+		else if (node.id && !/\d{3,}/.test(node.id)) anchor = `#${CSS.escape(node.id)}`;
+		if (anchor) {
+			parts.unshift(anchor);
+			if (unique()) break;
+			parts[0] = anchor + nth;
+		} else {
+			const classes = [...node.classList].filter((c) => !SCOPED_CLASS.test(c)).slice(0, 2);
+			parts.unshift(localName + classes.map((c) => `.${CSS.escape(c)}`).join('') + nth);
 		}
-		if (node.id && !/\d{3,}/.test(node.id)) {
-			parts.unshift(`#${CSS.escape(node.id)}`);
-			return parts.join(' > ');
-		}
-		let part = node.localName;
-		const classes = [...node.classList].filter((c) => !SCOPED_CLASS.test(c)).slice(0, 2);
-		if (classes.length) part += classes.map((c) => `.${CSS.escape(c)}`).join('');
-		const siblings = node.parentElement
-			? [...node.parentElement.children].filter((s) => s.localName === node.localName)
-			: [];
-		if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(node) + 1})`;
-		parts.unshift(part);
-		if (parts.length >= 6) break;
+		if ((anchor || parts.length >= READABLE_PARTS) && unique()) break;
 	}
 	return parts.join(' > ');
 }

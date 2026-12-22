@@ -409,7 +409,12 @@ describe('look consent', () => {
 			allowed: false,
 		});
 		deliver({ yubi: 1, type: 'route', route: '/again' });
-		expect(contentWindow.postMessage.mock.calls.length).toBe(before + 1);
+		expect(contentWindow.postMessage.mock.calls.length).toBe(before + 2);
+		expect(contentWindow.postMessage.mock.calls.at(-1)?.[0]).toEqual({
+			yubi: 1,
+			type: 'look:allow',
+			allowed: false,
+		});
 
 		localStorage.setItem(LOOK_ALLOWED_KEY, 'false');
 		const later = new YubiController(
