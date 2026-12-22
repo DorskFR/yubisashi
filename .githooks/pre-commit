@@ -2,3 +2,6 @@
 set -e
 files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.ts' '*.js' '*.mjs')
 [ -z "$files" ] || printf '%s\n' "$files" | xargs npx biome check --no-errors-on-unmatched
+if git diff --cached --name-only --diff-filter=ACMRD | grep -qE '^(cctui-plugin/src/.*\.(svelte|css)|package(-lock)?\.json)$'; then
+	npm run --silent lint:design
+fi
