@@ -1,3 +1,4 @@
+import type { TabCapture } from './capture.ts';
 import { selectorOf } from './inspect.ts';
 
 export type LookArgs = Record<string, unknown>;
@@ -8,6 +9,8 @@ export type LookContext = {
 	root: HTMLElement;
 	/** This document's subscriber id; a new page load gets a new one. */
 	instance?: string;
+	/** The tab shared by the pane, when the picker can ask for it. */
+	capture?: TabCapture;
 	/** Runs `fn` once the result has been posted (to navigate away after answering). */
 	after?: (fn: () => void) => void;
 };
@@ -34,7 +37,7 @@ const ACTIVE_EVERY_MS = 2000;
 const RECONNECT_MAX_MS = 30_000;
 const SEEN_MAX = 200;
 
-const randomId = () => {
+export const randomId = () => {
 	const bytes = new Uint8Array(16);
 	crypto.getRandomValues(bytes);
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -44,7 +47,7 @@ const randomId = () => {
  *  the matching handler. It subscribes only once `setAllowed` has told it the user's choice, so
  *  a request made during a reload waits for that choice instead of being served or refused. */
 export function createLookClient(options: LookClientOptions): LookClient {
-	const { doc, win, root, handlers } = options;
+	const { doc, win, root, capture, handlers } = options;
 	const base = options.base ?? '';
 	const ES = options.EventSource ?? (win as Window & typeof globalThis).EventSource;
 	const id = randomId();
@@ -97,7 +100,7 @@ export function createLookClient(options: LookClientOptions): LookClient {
 			else {
 				try {
 					const after = (fn: () => void) => void afters.push(fn);
-					const ctx: LookContext = { doc, win, root, instance: id, after };
+					const ctx: LookContext = { doc, win, root, capture, instance: id, after };
 					result = { ok: true, data: await handler(args, ctx) };
 					const selector = typeof args.selector === 'string' ? args.selector : undefined;
 					options.onServed?.(request.kind, selector);

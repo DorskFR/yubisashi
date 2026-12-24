@@ -1,4 +1,4 @@
 #!/bin/sh
+# The tests take minutes: CI runs them on every pull request.
 set -e
 npm run check
-npm test

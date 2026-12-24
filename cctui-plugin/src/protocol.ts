@@ -154,6 +154,12 @@ export function parseChildMessage(data: unknown): ChildMessage | null {
 			return data.status === 'connected' || data.status === 'lost'
 				? { yubi: YUBI, type: 'hmr', status: data.status }
 				: null;
+		case 'capture:request': {
+			const { requestId } = data;
+			return isStr(requestId) && requestId.length > 0 && requestId.length <= 64
+				? { yubi: YUBI, type: 'capture:request', requestId }
+				: null;
+		}
 		default:
 			return null;
 	}

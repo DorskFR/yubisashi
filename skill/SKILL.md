@@ -67,11 +67,12 @@ npx -y @dorsk/yubisashi look styles '.card > h2'       # computed style, box, vi
 npx -y @dorsk/yubisashi look measure '.dot' '.emoji'   # distances and alignment between two elements
 npx -y @dorsk/yubisashi look shot                      # PNG of the viewport, path printed
 npx -y @dorsk/yubisashi look shot '.card' --scale 2    # PNG of one element
+npx -y @dorsk/yubisashi look shot --live               # real pixels of the shared tab, or an error
 ```
 
 `--json` prints raw JSON. `look dom` takes `--depth N` and `--max-bytes N`; `look styles` takes
-`--props color,display`, `--all` and `--pseudo ::before`; `look shot` takes `--out FILE` and
-`--scale N`.
+`--props color,display`, `--all` and `--pseudo ::before`; `look shot` takes `--out FILE`,
+`--scale N`, `--live` and `--raster`.
 
 When to use it:
 
@@ -83,6 +84,11 @@ When to use it:
   CSS variables, the source `file:line` and the component chain.
 - Prefer `page`, `dom` and `styles` (cheap text) over `shot` (image tokens). Use `shot` only for
   visual questions: alignment, colours, what the user actually sees.
+- `shot` returns the tab's real pixels while the user shares it from the pane, else a render of
+  the DOM; the output says `live tab` for the first. Plain `shot` is right nearly always. Use
+  `--live` when a render would mislead (video, cross-origin images, filters, canvas).
+  Its colours can be slightly off: read those with `look styles`. An element must then be entirely inside the viewport: `yubi go <path> --scroll
+  '<selector>'` first. Do not combine it with `--scale`.
 - For spacing and alignment ("misaligned", "too much gap"), use `look measure <selA> <selB>`:
   it prints the px gap between the nearest edges on each axis, which edges and centres line up
   (within 0.5 px) and the near misses (up to 3 px off, e.g. `near miss: centre x A=438 B=441
@@ -105,7 +111,10 @@ Errors and what to do:
 - "the shot did not finish within …s (time budget)" or "the shot is … over the … budget": the
   page is too heavy to rasterize whole; shoot one element with a selector, or pass
   `--scale 0.5`.
-- A `shot` always prints a warning line about what the DOM raster cannot render (cross-origin
+- "the user is not sharing the tab" (`--live`): sharing needs the user's own click. Ask once for
+  the pane's "Share this tab with the agent" button if real pixels matter; otherwise use a plain
+  `shot`.
+- A `shot` rendered from the DOM prints a warning line about what it cannot render (cross-origin
   images, `<video>`, some filters, tainted canvases). Do not take blank areas there as a bug.
 
 ## Navigate: `yubi go`

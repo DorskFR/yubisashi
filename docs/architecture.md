@@ -36,6 +36,15 @@ yubi look ──token──▶ proxy ──SSE──▶ picker (framed) ──po
           ◀──JSON──        ◀─POST─          ◀──────────── look:allow ───────────
 ```
 
+**Tab capture** (`cctui-plugin/src/capture.ts`, `src/picker/capture.ts`): the pane, in the top
+document, may hold a `getDisplayMedia` stream of its own tab. `look shot` then has the picker hide
+its overlays and post `capture:request`; the pane grabs one frame, and answers `capture:frame` with
+a transferred PNG that the picker posts to the proxy like any other result. The pane mints the
+crop target from the element around its `<iframe>` rather than taking one from the app: a target on the
+app's root element has the height of the page, not of the frame, and the app gets no say in what
+is captured. Not from the `<iframe>` itself either: a reload replaces it, and Chromium cannot aim
+a capture anew once its target is gone.
+
 Injection goes through the response rather than `transformIndexHtml` because SvelteKit renders
 `app.html` itself and never calls that hook in dev. Rewriting the response covers plain Vite,
 SvelteKit and anything else that serves HTML through the dev server.

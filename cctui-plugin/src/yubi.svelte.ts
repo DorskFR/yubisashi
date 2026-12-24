@@ -1,4 +1,5 @@
 import type { ComposerBridge, PluginSession } from '../sdk/types.ts';
+import { TabShare } from './capture.ts';
 import { formatContextBlock } from './context.logic.ts';
 import { messages as m } from './messages.ts';
 import {
@@ -133,7 +134,15 @@ export class YubiController {
 	hmr = $state<HmrStatus>(null);
 	/** What the agent did with `yubi go` and `yubi show`, newest first. */
 	activity = $state<Activity[]>([]);
+	/** The tab is being captured for the agent's screenshots. */
+	sharing = $state(false);
 	frame: HTMLIFrameElement | null = null;
+	/** The element around the frame; unlike it, it stays when the frame is mounted anew. */
+	box: HTMLElement | null = null;
+	private share: TabShare | null = null;
+	/** Bumped by every stop, so a grant that arrives after one is dropped. */
+	private shareTurn = 0;
+	private asking = false;
 	private activityKey = 0;
 	private noticeTimer: ReturnType<typeof setTimeout> | null = null;
 	private sent = false;
@@ -213,8 +222,9 @@ export class YubiController {
 		this.pollTimer = null;
 	}
 
-	/** Stop polling when the pane unmounts. */
+	/** Stop polling and sharing when the pane unmounts. */
 	destroy() {
+		this.stopShare();
 		if (this.pollTimer) clearTimeout(this.pollTimer);
 		this.pollTimer = null;
 		if (this.noticeTimer) clearTimeout(this.noticeTimer);
@@ -247,6 +257,7 @@ export class YubiController {
 	async select(id: string) {
 		const preview = this.previews.find((p) => p.id === id);
 		if (!preview) return;
+		if (preview.id !== this.selected?.id) this.stopShare();
 		this.selected = preview;
 		await this.frameSelected();
 	}
@@ -318,6 +329,7 @@ export class YubiController {
 	}
 
 	private clear() {
+		this.stopShare();
 		this.selected = null;
 		this.url = '';
 		this.picking = false;
@@ -329,13 +341,74 @@ export class YubiController {
 		if (this.status === 'loading') this.status = 'waiting';
 		this.ruler = false;
 		if (this.pins.length) this.post({ type: 'pins:set', pins: this.pins });
+		this.greet();
+	}
+
+	/** What a freshly loaded picker must know; the consent last, as it starts serving looks. */
+	private greet() {
+		if (this.sharing) this.post({ type: 'capture:state', sharing: true });
 		this.post({ type: 'look:allow', allowed: this.lookAllowed });
+	}
+
+	toggleShare() {
+		if (this.sharing) this.stopShare();
+		else void this.startShare();
+	}
+
+	private async startShare() {
+		const { box } = this;
+		if (this.asking || !box || !this.lookAllowed || this.status !== 'connected') return;
+		const turn = ++this.shareTurn;
+		this.asking = true;
+		this.error = '';
+		try {
+			const share = await TabShare.start(box, () => {
+				if (turn === this.shareTurn) this.stopShare();
+			});
+			if (turn !== this.shareTurn || !share.live) {
+				share.stop();
+				return;
+			}
+			this.share = share;
+			this.sharing = true;
+			this.post({ type: 'capture:state', sharing: true });
+		} catch (err) {
+			const dismissed = (err as Error).name === 'NotAllowedError';
+			if (turn === this.shareTurn && !dismissed) this.error = (err as Error).message;
+		} finally {
+			this.asking = false;
+		}
+	}
+
+	private stopShare() {
+		this.shareTurn++;
+		this.share?.stop();
+		this.share = null;
+		if (!this.sharing) return;
+		this.sharing = false;
+		this.post({ type: 'capture:state', sharing: false });
+	}
+
+	private async sendFrame(requestId: string) {
+		const { share, frame } = this;
+		if (!share || !frame) {
+			this.post({ type: 'capture:frame', requestId, error: 'the tab is not shared' });
+			return;
+		}
+		try {
+			const png = await share.grab();
+			if (this.share !== share || this.frame !== frame) return;
+			this.post({ type: 'capture:frame', requestId, png }, [png]);
+		} catch (err) {
+			this.post({ type: 'capture:frame', requestId, error: (err as Error).message });
+		}
 	}
 
 	/** Flip the consent switch: remembered, and told to the framed picker at once. */
 	setLookAllowed(allowed: boolean) {
 		this.lookAllowed = allowed;
 		writeLookAllowed(allowed);
+		if (!allowed) this.stopShare();
 		this.post({ type: 'look:allow', allowed });
 	}
 
@@ -349,11 +422,13 @@ export class YubiController {
 		}, LOOK_NOTICE_MS);
 	}
 
-	post(msg: ParentPayload) {
+	post(msg: ParentPayload, transfer?: Transferable[]) {
 		const origin = this.origin;
 		const win = this.frame?.contentWindow;
 		if (!origin || !win) return;
-		win.postMessage($state.snapshot({ ...msg, yubi: YUBI }), origin);
+		const data = { ...msg, yubi: YUBI };
+		if (transfer) win.postMessage(data, origin, transfer);
+		else win.postMessage($state.snapshot(data), origin);
 	}
 
 	togglePick() {
@@ -378,7 +453,7 @@ export class YubiController {
 		if (!msg) return;
 		if (this.status !== 'connected') {
 			this.status = 'connected';
-			if (msg.type !== 'route') this.post({ type: 'look:allow', allowed: this.lookAllowed });
+			if (msg.type !== 'route') this.greet();
 		}
 		switch (msg.type) {
 			case 'pick:state':
@@ -386,7 +461,7 @@ export class YubiController {
 				break;
 			case 'route':
 				this.route = msg.route;
-				this.post({ type: 'look:allow', allowed: this.lookAllowed });
+				this.greet();
 				break;
 			case 'pick:cancel':
 				this.picking = false;
@@ -415,6 +490,9 @@ export class YubiController {
 				break;
 			case 'hmr':
 				this.hmr = msg.status;
+				break;
+			case 'capture:request':
+				void this.sendFrame(msg.requestId);
 				break;
 		}
 	}

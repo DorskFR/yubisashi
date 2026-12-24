@@ -33,11 +33,13 @@ consent (the pane's "Let the agent look" switch).
                           overlap) on each axis, and the edges and centres that line up
                           (within 0.5 px) or nearly do (up to 3 px off); the numbers ruler
                           mode draws in the pane
-  shot [selector]         PNG of the viewport (or the element), rendered from the DOM inside
-                          the user's tab; written to ${STATE_DIR}/shots/<timestamp>.png
+  shot [selector]         PNG of the viewport (or the element), written to
+                          ${STATE_DIR}/shots/<timestamp>.png: the tab's real pixels while the
+                          user shares it from the pane, else rendered from the DOM
       --out FILE          write the PNG there instead
-      --scale N           pixel ratio of the image (default 1)
-      --raster            accepted for compatibility; the DOM raster is the only path
+      --live              only the shared tab's pixels; fails when it is not shared
+      --raster            always render from the DOM, also while the tab is shared
+      --scale N           pixel ratio of a DOM render (default 1); implies --raster
 
 Options:
   --json                  raw JSON instead of text
@@ -261,12 +263,22 @@ const pngSize = (png: Buffer) =>
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 23);
 
 export type SavedShot =
-	| { path: string; width: number; height: number; scale: number; warnings: string[] }
+	| {
+			path: string;
+			source: 'tab' | 'raster';
+			width: number;
+			height: number;
+			scale: number;
+			warnings: string[];
+	  }
 	| { error: string };
 
 /** Writes the shot and returns what to print for it. */
-export function saveShot(result: ShotResult, io: LookIo, out?: string): SavedShot {
+export function saveShot(result: ShotResult, io: LookIo, out?: string, live = false): SavedShot {
 	if ('error' in result) return result;
+	const source = result.source ?? 'raster';
+	if (live && source !== 'tab')
+		return { error: 'the picker in the page is too old for --live; restart `yubi dev`' };
 	const comma = result.png.indexOf(',');
 	if (!result.png.startsWith('data:image/png;base64,') || comma < 0)
 		return { error: 'the browser returned something that is not a PNG' };
@@ -276,14 +288,14 @@ export function saveShot(result: ShotResult, io: LookIo, out?: string): SavedSho
 	const path = resolve(io.cwd, out ?? join(STATE_DIR, 'shots', `${stamp()}.png`));
 	mkdirSync(dirname(path), { recursive: true });
 	writeFileSync(path, png);
-	return { path, ...size, scale: result.scale, warnings: result.warnings };
+	return { path, source, ...size, scale: result.scale, warnings: result.warnings };
 }
 
 export function formatShot(saved: SavedShot): string {
 	if ('error' in saved) return saved.error;
 	return [
 		saved.path,
-		`${saved.width}x${saved.height} px (scale ${saved.scale})`,
+		`${saved.width}x${saved.height} px (${saved.source === 'tab' ? 'live tab, ' : ''}scale ${saved.scale})`,
 		...saved.warnings.map((w) => `warning: ${w}`),
 	].join('\n');
 }
@@ -311,6 +323,7 @@ export function parseLook(argv: string[]): LookCommand | { usage: string; error?
 			out: { type: 'string' },
 			scale: { type: 'string' },
 			raster: { type: 'boolean', default: false },
+			live: { type: 'boolean', default: false },
 			help: { type: 'boolean', short: 'h', default: false },
 		},
 		allowPositionals: true,
@@ -373,16 +386,21 @@ export function parseLook(argv: string[]): LookCommand | { usage: string; error?
 			const scale = values.scale === undefined ? undefined : Number(values.scale);
 			if (scale !== undefined && !(scale > 0 && scale <= 4))
 				return { usage: LOOK_USAGE, error: `invalid --scale ${values.scale}` };
-			const out = values.out;
+			const { live, raster, out } = values;
+			if (live && (raster || scale !== undefined))
+				return {
+					usage: LOOK_USAGE,
+					error: `--live cannot be combined with ${raster ? '--raster' : '--scale'}`,
+				};
 			const timeoutMs = seconds === undefined ? SHOT_TIMEOUT_MS : base.timeoutMs;
 			const budget = Math.max(1000, timeoutMs - SHOT_MARGIN_MS);
 			return {
 				...base,
 				timeoutMs,
 				kind,
-				args: { selector, scale, budget },
+				args: { selector, scale, budget, live, raster },
 				format: (d) => formatShot(d as SavedShot),
-				finish: (d, io) => saveShot(d as ShotResult, io, out),
+				finish: (d, io) => saveShot(d as ShotResult, io, out, live),
 			};
 		}
 		default:

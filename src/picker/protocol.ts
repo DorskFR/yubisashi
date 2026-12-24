@@ -40,6 +40,10 @@ export type ParentMessage = Marked<
 	| { type: 'show:focus'; id: number }
 	/** Ruler mode on or off; `grid` draws a grid of that many px (0 or absent: none). */
 	| { type: 'ruler:set'; on: boolean; grid?: number }
+	/** The pane started or stopped sharing its tab. */
+	| { type: 'capture:state'; sharing: boolean }
+	/** Answers `capture:request`: the framed app as a PNG (transferred), or why there is none. */
+	| { type: 'capture:frame'; requestId: string; png?: ArrayBuffer; error?: string }
 >;
 
 /** App document → parent window. */
@@ -66,6 +70,8 @@ export type ChildMessage = Marked<
 	| { type: 'agent:showed'; id: number; label: string }
 	/** The dev server's hot-reload socket opened or dropped. */
 	| { type: 'hmr'; status: 'connected' | 'lost' }
+	/** Asks the pane for one frame of the tab it shares. */
+	| { type: 'capture:request'; requestId: string }
 >;
 
 const PARENT_TYPES: ReadonlySet<string> = new Set([
@@ -76,6 +82,8 @@ const PARENT_TYPES: ReadonlySet<string> = new Set([
 	'look:allow',
 	'show:focus',
 	'ruler:set',
+	'capture:state',
+	'capture:frame',
 ]);
 const CHILD_TYPES: ReadonlySet<string> = new Set([
 	'pick:state',
@@ -89,6 +97,7 @@ const CHILD_TYPES: ReadonlySet<string> = new Set([
 	'agent:showed',
 	'hmr',
 	'ruler:state',
+	'capture:request',
 ]);
 
 const isMarked = (data: unknown): data is { yubi: typeof YUBI; type: string } =>
@@ -97,8 +106,18 @@ const isMarked = (data: unknown): data is { yubi: typeof YUBI; type: string } =>
 	(data as { yubi?: unknown }).yubi === YUBI &&
 	typeof (data as { type?: unknown }).type === 'string';
 
+const isCapture = (data: { type: string }): boolean => {
+	const { type, sharing, requestId, png, error } = data as Record<string, unknown>;
+	if (type === 'capture:state') return typeof sharing === 'boolean';
+	if (type !== 'capture:frame') return true;
+	return (
+		typeof requestId === 'string' &&
+		(png instanceof ArrayBuffer || (!png && typeof error === 'string'))
+	);
+};
+
 export const isParentMessage = (data: unknown): data is ParentMessage =>
-	isMarked(data) && PARENT_TYPES.has(data.type);
+	isMarked(data) && PARENT_TYPES.has(data.type) && isCapture(data);
 
 export const isChildMessage = (data: unknown): data is ChildMessage =>
 	isMarked(data) && CHILD_TYPES.has(data.type);

@@ -77,7 +77,8 @@ yubi look page                        # route, title, viewport, scroll, device p
 yubi look dom [selector]              # the live DOM, compact; default root is body
 yubi look styles <selector>           # computed style, box model, rect, visibility, source
 yubi look measure <selA> <selB>       # distances and alignment between two elements
-yubi look shot [selector]             # PNG rendered from the DOM in the user's tab
+yubi look shot [selector]             # PNG of the app: the shared tab's pixels, else a DOM render
+yubi look shot [selector] --live      # only the shared tab's pixels, or an error
 ```
 
 Every command takes `--json` (raw JSON) and `--timeout S` (default 15 s, 60 s for `shot`).
@@ -100,14 +101,20 @@ Every command takes `--json` (raw JSON) and `--timeout S` (default 15 s, 60 s fo
   how far B's start and end sit from A's), and the edges and centres that line up within
   0.5 px or miss by up to 3 px, with the source `file:line` of both. The numbers come from the
   same code as the pane's ruler mode, so they match what the user saw.
-- `look shot` rasterizes the viewport or one element with a DOM-to-canvas renderer
+- `look shot` has two sources. While the user shares the tab from the pane (see
+  [Sharing the tab](#sharing-the-tab)) it is a frame of what the browser shows, cropped to the
+  framed app, or to the element when it lies entirely inside the viewport. Otherwise, or when a
+  live frame cannot be had (a warning line says why), it is a DOM raster. `--live` fails instead
+  of falling back; `--raster` always renders the DOM. `--json` tells which one it was in
+  `source`: `tab` or `raster`.
+- The DOM raster draws the viewport or one element with a DOM-to-canvas renderer
   ([modern-screenshot](https://github.com/qq15725/modern-screenshot)) inside the user's tab, no
   permission prompt. The renderer is a separate chunk, `/__yubi/raster.js`, fetched on the first
   shot; the picker itself stays dependency-free. The PNG lands in `.yubisashi/shots/<timestamp>.png`
-  (or `--out FILE`), `--scale N` sets the pixel ratio, and a warning line lists what a raster
+  (or `--out FILE`), `--scale N` sets the pixel ratio (and always renders the DOM: a live frame
+  comes at the screen's own ratio), and a warning line lists what a raster
   cannot show: cross-origin images without CORS, `<video>`, some filters and
-  `backdrop-filter`, canvases tainted by cross-origin content. `--raster` is accepted; the DOM
-  raster is the only capture path. A viewport shot keeps the boxes of elements wholly below or
+  `backdrop-filter`, canvases tainted by cross-origin content. A viewport shot keeps the boxes of elements wholly below or
   right of the viewport but skips what is inside them, so long pages stay cheap. It has a time
   budget (the request timeout minus 3 s) and a size budget (9 MB of PNG data); going over
   either fails with that reason.
@@ -121,6 +128,23 @@ The event stream to the tab survives being cut: tunnels in between end long requ
 preview does every minute), so a dropped stream keeps its tab and pending requests for 5 s; on
 reconnect the pending requests are sent again (the picker ignores ids it has seen). A tab that
 unloads says so and stops receiving requests at once.
+
+## Sharing the tab
+
+The pane's screen button shares the tab cctui runs in, so `yubi look shot` returns the app
+as the browser shows it: videos, cross-origin images, filters and canvases included. The browser asks
+first and offers only this tab. While sharing, the button stays lit, the status bar shows
+"Sharing tab" and the browser shows its own notice.
+
+- Only the framed app leaves the pane. Chrome and Edge crop the capture themselves: with
+  element capture where it exists, which also leaves out cctui's own popovers over the app,
+  else with region capture. A browser with neither gets the frame cut out of the tab's image.
+- It never starts without a click. It ends with the same button, the browser's own notice, the
+  "Let the agent look" switch, a change of preview, or closing the pane. A reload keeps it.
+- A screen, a window or another tab is refused.
+- Frames come from a video stream: an odd width or height loses its last pixel, and colours can
+  be slightly off. Read exact colours with `look styles`.
+- The button is absent where the browser cannot share a tab (phones, plain-HTTP pages).
 
 ## Ruler mode
 
@@ -194,8 +218,9 @@ yubi show --clear
   `yubi dev` (the Vite plugin has no look channel). `yubi dev --no-look` turns the channel off
   altogether; `--look-timeout S` changes the default wait.
 
-Live tab capture (sharing the tab itself) is not part of this release; `shot` is always the DOM
-raster.
+- Tab capture: the pane holds the stream and gives out single PNG frames, only while the user
+  shares and allows looking, only to the framed document at the preview's origin, and only of
+  that frame.
 
 ## Use as a Vite plugin
 
@@ -264,6 +289,8 @@ Parent → app:
 | `look:allow` | `allowed: boolean` (the consent switch) |
 | `show:focus` | `id: number` (scroll back to highlight #id) |
 | `ruler:set`  | `on: boolean`, `grid?: number` (grid size in px, 0 for none) |
+| `capture:state` | `sharing: boolean` (the pane shares its tab) |
+| `capture:frame` | `requestId: string`, `png?: ArrayBuffer` (transferred) or `error?: string` |
 
 App → parent:
 
@@ -280,6 +307,7 @@ App → parent:
 | `agent:navigated` | `from: string`, `to: string`                  |
 | `agent:showed`  | `id: number`, `label: string`                   |
 | `hmr`           | `status: 'connected' \| 'lost'`                 |
+| `capture:request` | `requestId: string` (answered by `capture:frame`) |
 
 `Target`: `tag`, `selector`, `text`, `html`, `attrs`, `rect`, `source?: { file, line, column }`,
 `stack: Frame[]` (the components that rendered it). Types and the `isParentMessage` /
