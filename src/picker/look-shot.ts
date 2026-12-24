@@ -1,11 +1,12 @@
-import type { LookContext, LookHandler } from './look.ts';
+import type { LookArgs, LookContext, LookHandler } from './look.ts';
 import { resolveOne } from './look-dom.ts';
+import { liveShot } from './look-live.ts';
+import { checkSize, hideOverlays, NARROW } from './shot-output.ts';
 
 export const RASTER_PATH = '/__yubi/raster.js';
 
-/** Data URL length the proxy still accepts once wrapped in JSON (its cap is 10 MB). */
-export const MAX_SHOT_CHARS = 9 * 1024 * 1024;
 export const DEFAULT_SHOT_BUDGET_MS = 45_000;
+const LIVE_TIMEOUT_MS = 8_000;
 
 export const RASTER_WARNING =
 	'raster shot: cross-origin images without CORS, <video>, some filters/backdrop-filter and canvases tainted by cross-origin content render blank or wrong';
@@ -13,6 +14,8 @@ export const RASTER_WARNING =
 export type ShotResult =
 	| {
 			png: string;
+			/** `tab`: real pixels of the shared tab; absent or `raster`: rendered from the DOM. */
+			source?: 'tab' | 'raster';
 			width: number;
 			height: number;
 			scale: number;
@@ -27,7 +30,6 @@ type Raster = {
 };
 
 let raster: Promise<Raster> | null = null;
-let hidden = 0;
 
 /** The DOM-to-canvas renderer, fetched from the proxy on the first shot only. */
 const loadRaster = (win: Window) => {
@@ -40,8 +42,6 @@ const loadRaster = (win: Window) => {
 	}
 	return raster;
 };
-
-const mb = (chars: number) => `${(chars / 1024 / 1024).toFixed(1)} MB`;
 
 /** Keeps the boxes of elements wholly below or right of the viewport but skips what is inside
  *  them, so the cost of a viewport shot follows what is visible rather than the page length. */
@@ -63,8 +63,6 @@ export function viewportFilter(win: Window, root: Element) {
 		return !parent || !below(parent);
 	};
 }
-
-const NARROW = 'shoot one element with a selector or lower --scale';
 
 /** Cloning is one long task: about this many nodes keep the tab frozen for seconds. */
 export const MAX_SHOT_NODES = 20_000;
@@ -124,7 +122,7 @@ function withBudget<T>(job: Promise<T>, ms: number): Promise<T> {
 	return Promise.race([job, late]).finally(() => clearTimeout(timer));
 }
 
-export const lookShot: LookHandler = async (args, { doc, win, root }: LookContext) => {
+const rasterShot = async (args: LookArgs, { doc, win, root }: LookContext) => {
 	const scale = typeof args.scale === 'number' && args.scale > 0 ? args.scale : 1;
 	const selector = typeof args.selector === 'string' && args.selector ? args.selector : undefined;
 	const budget =
@@ -163,22 +161,17 @@ export const lookShot: LookHandler = async (args, { doc, win, root }: LookContex
 					marginTop: `${-win.scrollY}px`,
 				},
 			};
-	hidden++;
-	root.style.display = 'none';
+	const unhide = hideOverlays(root);
 	const unmark = selector ? () => {} : markStuck(doc, win);
 	const job = domToPng(target, options).finally(() => {
 		unmark();
-		hidden--;
-		if (!hidden) root.style.display = '';
+		unhide();
 	});
-	const png = await withBudget(job, budget);
-	if (png.length > MAX_SHOT_CHARS)
-		throw new Error(
-			`the shot is ${mb(png.length)}, over the ${mb(MAX_SHOT_CHARS)} budget; ${NARROW}`,
-		);
+	const png = checkSize(await withBudget(job, budget));
 	const rect = selector ? target.getBoundingClientRect() : viewport;
 	return {
 		png,
+		source: 'raster',
 		width: Math.round(rect.width * scale),
 		height: Math.round(rect.height * scale),
 		scale,
@@ -186,4 +179,25 @@ export const lookShot: LookHandler = async (args, { doc, win, root }: LookContex
 		selector,
 		warnings: [RASTER_WARNING],
 	} satisfies ShotResult;
+};
+
+/** The shared tab's own pixels when the pane shares it, else the DOM raster. A given `scale` asks
+ *  for a re-render, which only the raster can do. */
+export const lookShot: LookHandler = async (args, ctx) => {
+	const budget =
+		typeof args.budget === 'number' && args.budget > 0 ? args.budget : DEFAULT_SHOT_BUDGET_MS;
+	const timeout = Math.min(LIVE_TIMEOUT_MS, budget / 2);
+	if (args.live === true) return liveShot(args, ctx, timeout);
+	if (!ctx.capture?.sharing || args.raster === true || typeof args.scale === 'number')
+		return rasterShot(args, ctx);
+	const started = Date.now();
+	try {
+		return await liveShot(args, ctx, timeout);
+	} catch (err) {
+		const left = Math.max(1, budget - (Date.now() - started));
+		const shot = await rasterShot({ ...args, budget: left }, ctx);
+		if ('error' in shot) return shot;
+		const warning = `not a live capture: ${(err as Error).message}`;
+		return { ...shot, warnings: [warning, ...shot.warnings] } satisfies ShotResult;
+	}
 };

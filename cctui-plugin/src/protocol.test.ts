@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isParentMessage } from '../../src/picker/protocol.ts';
 import { isTrustedEvent, originOf, parseChildMessage, YUBI } from './protocol.ts';
 
 const target = {
@@ -168,5 +169,27 @@ describe('ruler messages', () => {
 		expect(parseChildMessage({ ...selected, targets: [target], measure: pair })).toBeNull();
 		const plain = parseChildMessage(selected);
 		expect(plain?.type === 'pick:selected' && 'measure' in plain).toBe(false);
+	});
+});
+
+describe('capture messages', () => {
+	it('parses a frame request and rejects one without a usable id', () => {
+		const ask = (requestId: unknown) =>
+			parseChildMessage({ yubi: YUBI, type: 'capture:request', requestId, extra: 1 });
+		expect(ask('7')).toEqual({ yubi: YUBI, type: 'capture:request', requestId: '7' });
+		for (const bad of [undefined, 7, '', 'x'.repeat(65), null]) expect(ask(bad)).toBeNull();
+	});
+
+	it('the picker side accepts only well-formed states and frames', () => {
+		const ok = (msg: object) => isParentMessage({ yubi: YUBI, ...msg });
+		expect(ok({ type: 'capture:state', sharing: true })).toBe(true);
+		expect(ok({ type: 'capture:state', sharing: 'yes' })).toBe(false);
+		const png = new ArrayBuffer(4);
+		expect(ok({ type: 'capture:frame', requestId: '1', png })).toBe(true);
+		expect(ok({ type: 'capture:frame', requestId: '1', error: 'no' })).toBe(true);
+		expect(ok({ type: 'capture:frame', requestId: '1' })).toBe(false);
+		expect(ok({ type: 'capture:frame', requestId: '1', png: 'data:' })).toBe(false);
+		expect(ok({ type: 'capture:frame', png })).toBe(false);
+		expect(isParentMessage({ type: 'capture:state', sharing: true })).toBe(false);
 	});
 });

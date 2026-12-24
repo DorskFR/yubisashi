@@ -1,3 +1,4 @@
+import { createTabCapture } from './capture.ts';
 import { createGo } from './go.ts';
 import { HMR_EVENT } from './hmr-watch.ts';
 import { describe, label } from './inspect.ts';
@@ -115,6 +116,7 @@ export function createPicker(options: PickerOptions): PickerHandle {
 		const data = { ...message, yubi: YUBI };
 		for (const o of origin ? [origin] : allowed) parent.postMessage(data, o);
 	};
+	const capture = createTabCapture(send);
 	if (options.look && parent !== win) {
 		show = createShow({
 			doc,
@@ -126,6 +128,7 @@ export function createPicker(options: PickerOptions): PickerHandle {
 			doc,
 			win,
 			root,
+			capture,
 			handlers: {
 				page: lookPage,
 				dom: lookDom,
@@ -259,6 +262,8 @@ export function createPicker(options: PickerOptions): PickerHandle {
 		else if (msg.type === 'pick:stop') setPicking(false);
 		else if (msg.type === 'pick:clear') clear(msg.id);
 		else if (msg.type === 'look:allow') look?.setAllowed(msg.allowed);
+		else if (msg.type === 'capture:state') capture.setSharing(msg.sharing);
+		else if (msg.type === 'capture:frame') capture.settle(msg);
 		else if (msg.type === 'show:focus') show?.focus(msg.id);
 		else if (msg.type === 'ruler:set') setRuler(msg.on, msg.grid);
 		else setPins(msg.pins);
@@ -411,6 +416,7 @@ export function createPicker(options: PickerOptions): PickerHandle {
 			return selection.map((s) => s.info);
 		},
 		destroy() {
+			capture.destroy();
 			look?.destroy();
 			show?.destroy();
 			win.removeEventListener(HMR_EVENT, onHmr);

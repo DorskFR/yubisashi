@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Badge, Button, IconButton, Input, Select, Switch, Text, Toolbar } from '@dorsk/tsumikit';
 	import type { PaneProps } from '../sdk/types.ts';
+	import { canShareTab } from './capture.ts';
 	import { messages as m } from './messages.ts';
 	import { GRID_SIZES, YubiController } from './yubi.svelte.ts';
 
@@ -20,7 +21,7 @@
 			case 'waiting':
 				return m.statusWaiting;
 			case 'connected':
-				return m.statusConnected;
+				return ctl.sharing ? '' : m.statusConnected;
 		}
 	});
 	let path = $derived(ctl.route);
@@ -130,6 +131,21 @@
 					d="M21.3 8.7 8.7 21.3a1 1 0 0 1-1.4 0l-4.6-4.6a1 1 0 0 1 0-1.4L15.3 2.7a1 1 0 0 1 1.4 0l4.6 4.6a1 1 0 0 1 0 1.4zM7.5 10.5l2 2M10.5 7.5l2 2M13.5 4.5l2 2M4.5 13.5l2 2"
 				/>
 			</IconButton>
+			{#if canShareTab()}
+				<IconButton
+					box="sm"
+					pressed={ctl.sharing}
+					label={ctl.sharing ? m.shareStop : m.share}
+					title={ctl.sharing ? m.shareStop : `${m.share} — ${m.shareHint}`}
+					disabled={!ctl.sharing && (ctl.status !== 'connected' || !ctl.lookAllowed)}
+					data-journey="share"
+					onclick={() => ctl.toggleShare()}
+				>
+					<path
+						d="M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8M12 17v4M17 8l5-5M17 3h5v5"
+					/>
+				</IconButton>
+			{/if}
 			{#if ctl.ruler}
 				<Select
 					size="sm"
@@ -142,7 +158,7 @@
 			{/if}
 		</div>
 	</Toolbar>
-	<div class="frame">
+	<div class="frame" bind:this={ctl.box}>
 		{#if ctl.url}
 			{#key ctl.epoch}
 				<iframe
@@ -196,7 +212,8 @@
 	{/if}
 	<div class="status" data-journey="status" data-status={ctl.status}>
 		{#if ctl.selected}
-			<Text size="sm" tone="faint">{ctl.lookAllowed ? statusText : m.lookOff}</Text>
+			{@const text = ctl.lookAllowed ? statusText : m.lookOff}
+			{#if text}<Text size="sm" tone="faint">{text}</Text>{/if}
 		{:else if ctl.disabled}
 			<Text size="sm" tone="faint">{m.previewsDisabled}</Text>
 		{:else if ctl.boot === 'pending'}
@@ -206,6 +223,9 @@
 			<Button size="sm" data-journey="retry-start" onclick={() => ctl.startServer()}>{m.retry}</Button>
 		{:else}
 			<Text size="sm" tone="faint">{m.empty}</Text>
+		{/if}
+		{#if ctl.sharing}
+			<Badge tone="danger" size="sm" data-journey="sharing">{m.sharing}</Badge>
 		{/if}
 		{#if ctl.pins.length}
 			<Badge tone="accent" size="sm">{m.pins(ctl.pins.length)}</Badge>
@@ -288,6 +308,8 @@
 		flex: 1 1 auto;
 		min-height: 0;
 		background: var(--bg-elevated);
+		/* Element capture needs a stacking context. */
+		isolation: isolate;
 	}
 	iframe {
 		display: block;
