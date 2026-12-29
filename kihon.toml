@@ -1,0 +1,8 @@
+commit = ["web-format"]
+gate = ["npm run check"]
+
+[[run]]
+name = "design"
+on = "pre-commit"
+when = ["cctui-plugin/src/*.svelte", "cctui-plugin/src/*.css", "package.json", "package-lock.json"]
+command = "npm run --silent lint:design"
